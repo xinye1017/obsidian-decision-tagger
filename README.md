@@ -1,68 +1,66 @@
 # Decision Tagger
 
-An intelligent Obsidian tagging plugin powered by System-1 decision models (e.g. Jev) with multi-key parallel classification acceleration.
+Automatically classify your notes in Obsidian with decision models.
 
 [English](README.md) · [简体中文](README_zh.md) · [日本語](README_ja.md) · [Releases](https://github.com/xinye1017/obsidian-decision-tagger/releases)
 
 ---
 
-**Decision Tagger** evaluates your notes against customizable decision rules with high precision. It supports instant tag suggestions for active notes, folder-scoped or full-vault batch processing, and multi-key concurrent acceleration to tag thousands of notes in minutes.
+**Decision Tagger** evaluates your notes against customizable decision rules powered by System-1 decision models (such as Jev on TypeSafe or decision models on OpenRouter). It supports interactive single-note classification, folder-scoped or full-vault batch scanning with background execution, and multi-key concurrent acceleration.
 
 ---
 
 ## Key Features
 
 - **Folder-Scoped & Vault-Wide Batch Classification**
-  - **Target specific folders or the entire vault**: Easily classify your entire vault or narrow down to specific directories (e.g. `Inbox/`, `Projects/`, or `Readings/`).
-  - **Interactive folder picker with note counts**: Inspect real-time note counts for each directory level to accurately plan and scope your batch runs.
-  - Recursively processes subdirectories while safely respecting note boundaries and non-markdown files.
-  - **Scan first, apply later**: scanning only proposes additions and never writes. Existing tags stay untouched until you explicitly click Apply tags.
-  - **Choose tags per run**: select which tags to classify in the batch panel, with select all and deselect all.
-  - **Background scanning**: after a scan starts, click Scan in background to hide the panel; the scan continues, and reopening the batch panel shows live progress. Apply manually when ready.
+  - **Target specific folders or the entire vault**: Classify your entire vault or drill down level by level to specific folders (e.g. `Inbox/`, `Projects/`, or `Readings/`).
+  - **Interactive folder picker with note counts**: View real-time Markdown note counts at each directory level while automatically skipping hidden folders and template directories.
+  - **Choose tags per run**: Select which tags from your library to evaluate for each batch run, with one-click **Select all** and **Deselect all**.
+  - **Scan first, apply later**: Scanning only proposes additions in memory and never modifies notes. Existing tags stay untouched until you click **Apply tags** to write eligible tags.
+  - **Background scanning**: Click **Scan in background** after starting a scan to close the panel while scanning continues; reopen anytime to inspect progress, or click **View results** from the completion notice to review and apply.
 
 - **Multi-Key Parallel Classification Acceleration**
-  - Configure multiple API keys for your provider; the batch runner automatically spins up concurrent workers (up to 8 parallel streams) to dramatically cut down scan time.
-  - **In-flight request load balancing**: New tasks are dynamically dispatched to the key with the fewest active in-flight requests, avoiding single-key saturation and rate limits.
-  - **Automatic error failover & cooldown**: Keys encountering rate limits (`429`) enter a temporary cooldown and resume automatically; dead keys (`401`/`402`/`403`) are safely dropped from active rotation.
+  - Configure multiple API keys per provider to automatically run concurrent workers (up to 8 parallel streams).
+  - **In-flight request load balancing**: Dispatches each new note to the key with the fewest active in-flight requests.
+  - **Automatic failover & cooldown**: Keys hitting rate limits (`429`) enter a cooldown and automatically resume afterward; unauthorized or exhausted keys (`401`/`402`/`403`) are rotated out safely.
 
-- **Real-time Batch Progress & Observability**
-  - Displays real-time progress bar, percentage, and elapsed time.
-  - When running in parallel, inspects currently active notes in flight and displays concurrency level in the header.
-  - Keeps a scrolling log of the 100 most recent scan results (suggested additions, suggested removals, unchanged notes, and failures), then shows what was actually written after applying.
-  - Clean cancel/stop: Aborts scanning or applying without corrupting notes.
+- **Real-Time Progress & Observability**
+  - Displays scan/apply progress bar, completion percentage, pending/applied tag counts, affected notes, and failure counts.
+  - During parallel execution, shows active concurrency and notes currently in flight.
+  - Keeps a scrollable log of the 100 most recent entries (suggested additions with confidence scores, top confidence on unchanged notes, applied tags, and errors) with safe cancellation at any point.
 
-- **Interactive Single Note Suggestions**
-  - Trigger tag suggestions on the active note or via right-click file context menu.
-  - Categorizes tags into recommended (exceeding confidence threshold) and other decisions.
-  - Add tags individually or apply all recommended tags with one click.
+- **Interactive Single-Note Classification**
+  - Trigger via command palette, ribbon icon, or file context menu (**Classify Note**).
+  - Adjust confidence threshold at **1% precision** directly inside the modal and toggle **Auto-start classification** (or trigger manually via **Start classification** when disabled).
+  - Separates eligible recommendations from lower-confidence decisions, allowing one-by-one additions or one-click **Apply recommended tags**.
 
-- **Customizable Tag Rule Library & Vault Sync**
-  - Import existing vault tags into your rule library with one click.
-  - Customize questions, match criteria, and exclusions per tag.
-  - **Vault-wide renaming & deletion**: Renaming or deleting a tag in settings can automatically update or clean up frontmatter across all notes in your vault.
+- **Model Provider, Live Catalog & Connection Test**
+  - Supports **TypeSafe** and **OpenRouter** out of the box.
+  - **Editable Model ID combobox**: Click **Refresh decision models** to fetch decision-capable models using your current key(s) (filtered for `decisions` output modality on OpenRouter), filter by typing, or type any custom model ID and press `Enter` to save.
+  - **Built-in connection test**: Verify single keys or full key pools and inspect per-key health and latency directly in settings.
 
-- **Non-Destructive Frontmatter Updates**
-  - Uses Obsidian's native `processFrontMatter` API to append tags.
-  - Preserves existing YAML fields, body content, and formatting without duplicate tags.
+- **Tag Library & Vault-Wide Sync**
+  - **Scan Vault Tags**: Import existing vault tags into your library in one click.
+  - **Per-tag note counts & note browser**: Each tag card displays its live note count (`#tag (N)`). Click any tag to open a list of matching notes and jump straight to any note.
+  - **Advanced prompt rules**: Customize evaluation question, match criteria, and other criteria inside collapsible **Advanced settings** (with clickable help popovers), or leave blank for language-aware auto-generated prompts that update automatically when renaming tags.
+  - **Vault-wide rename & delete**: Renaming or deleting a tag from the edit modal updates frontmatter and inline tags across all matching notes in your vault (with confirmation before deletion).
 
-- **Polished UX & In-Place Refresh**
-  - Retains scroll position in settings when switching providers, toggling rules, or updating keys.
-  - Flexible API key input: comma-separated, newline-separated, or via a dedicated batch manager with one-click clipboard paste.
-  - Full dark/light mode integration and native bilingual support (English & Simplified Chinese).
+- **Non-Destructive Frontmatter & Polished UX**
+  - Uses Obsidian's atomic `processFrontMatter` API to update YAML `tags` cleanly without altering unrelated properties or note body formatting.
+  - Preserves settings scroll position across refreshes, debounces settings writes, and supports English and Simplified Chinese UI in both light and dark themes.
 
 ---
 
 ## Getting Started
 
-### 1. Installation
+### Option A: Manual Installation
 
-#### Option A: Manual Installation
 1. Download `main.js`, `manifest.json`, and `styles.css` from the latest [Release](https://github.com/xinye1017/obsidian-decision-tagger/releases).
-2. Create a folder named `decision-tagger` under your vault's plugin directory: `<Vault>/.obsidian/plugins/decision-tagger/`.
-3. Copy the downloaded files into that folder.
-4. In Obsidian, go to **Settings → Community plugins** and enable **Decision Tagger**.
+2. Create `<Vault>/.obsidian/plugins/decision-tagger/` and copy the 3 files into it.
+3. In Obsidian, go to **Settings → Community plugins** and enable **Decision Tagger**.
 
-#### Option B: Build from Source
+### Option B: Build from Source
+
 ```sh
 git clone https://github.com/xinye1017/obsidian-decision-tagger.git
 cd obsidian-decision-tagger
@@ -76,27 +74,27 @@ npm run build
 
 Open **Settings → Decision Tagger**:
 
-1. **Model Provider**:
-   - **TypeSafe**: Preconfigured endpoint `https://api.typesafe.ai/v1/systemone` with model `jev-latest`.
-   - **OpenRouter**: Preconfigured endpoint `https://openrouter.ai/api/alpha/decisions` with free decision model `respan/span-01-lite:free` (or your custom decision model ID).
-2. **API Key & Account Pool**:
-   - Enter your API Key directly.
-   - To configure multiple accounts for parallel acceleration, separate keys by commas (`key1, key2`) or click **Batch Import** to paste keys line-by-line from your clipboard.
-3. **Confidence Threshold**:
-   - Adjust the slider (e.g. 70%) to set the minimum probability required for tags to be automatically applied.
-4. **Tag Rules Library**:
-   - Click **Scan Vault Tags** to import existing tags.
-   - Click **Create Tag** or the edit icon to refine decision criteria for any tag.
+1. **Interface Language & Confidence Threshold**:
+   - Switch between **English** and **简体中文**.
+   - Adjust the **Confidence threshold** slider (`10%–95%`, default `70%`, `5%` step in settings; `1%` fine adjustment inside the single-note modal).
+2. **Model Provider**:
+   - **TypeSafe**: Endpoint `https://api.typesafe.ai/v1/systemone`, default model `jev-latest`.
+   - **OpenRouter**: Endpoint `https://openrouter.ai/api/alpha/decisions`, default model `respan/span-01-lite:free`.
+3. **API Key**:
+   - Enter one or more API keys separated by commas or newlines, or click the **Batch Import** icon to paste/copy/clear keys line by line.
+4. **Model ID**:
+   - Pick a model from the dropdown, click the refresh button to load decision models from the provider catalog, or type a custom model ID and press `Enter`.
+   - Click the plug button next to Model ID to test key connectivity and latency.
+5. **Vault Actions & Tag Library**:
+   - Click **Scan Vault Tags** to import tags already used in your vault, **+ New Tag** to add rules, or **Open Batch Panel** to run a batch scan.
 
 ---
 
 ## How It Works
 
-1. **Context Extraction**: For each note, extracts the title, top 8 headings, the first 450 characters of the body, and the last 260 characters for long notes (short notes include folder context). Frontmatter and existing inline tags are stripped to avoid biasing the model.
-2. **System-1 Decision Architecture**: Sends the structured note context and selected rules to the decision endpoint as clean data (not prompt injections).
-3. **Evaluation & Writing**:
-   - The decision model scores each selected tag with a choice and confidence probability.
-   - Matching tags meeting or exceeding your threshold are safely written to the note's frontmatter.
+1. **Context Extraction**: Extracts each note's title, top 8 headings, the first 450 characters of the body, and the last 260 characters for long notes (short notes include folder context), stripping frontmatter and existing inline tags to avoid bias.
+2. **System-1 Decision Architecture**: Sends the structured note context and selected rules to the decision endpoint as clean data rather than prompt-injection-prone free-form text.
+3. **Evaluation & Writing**: Each selected tag receives a decision and confidence probability; eligible tags meeting your threshold are written safely via `processFrontMatter`.
 
 ---
 
@@ -105,10 +103,10 @@ Open **Settings → Decision Tagger**:
 ```sh
 npm install          # Install dependencies
 npm run check        # Run TypeScript type check
-npm test             # Run comprehensive unit test suite
-npm run build        # Build production bundle
-npm run preview      # Launch mock UI preview server at http://127.0.0.1:4178
-npm run live         # Integration test against a live endpoint (optional)
+npm test             # Run unit test suite (65 tests)
+npm run build        # Build production bundle and deploy to local vault if configured
+npm run preview      # Launch local UI preview server at http://127.0.0.1:4178
+npm run live         # Optional integration check against a live decision endpoint
 ```
 
 ---
