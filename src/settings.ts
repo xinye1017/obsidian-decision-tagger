@@ -1,11 +1,12 @@
-import { App, Modal, Notice, PluginSettingTab, Setting, setIcon } from "obsidian";
+import { App, type ExtraButtonComponent, Modal, Notice, PluginSettingTab, Setting, setIcon } from "obsidian";
 import type JevTaggerPlugin from "./main";
 import type { TagDefinition } from "./jevClient";
 import { BatchTagModal } from "./batchTagModal";
 import { TagModal } from "./tagModal";
 import { Language, LANGUAGES, LANGUAGE_OPTIONS, TranslationKey, t } from "./i18n";
-import { ModelProfile, ModelProvider, PROVIDERS } from "./modelClient";
-import { parseApiKeys } from "./keyPool";
+import { ModelClient, ModelError, ModelProfile, ModelProvider, PROVIDERS, validateProfile } from "./modelClient";
+import { classifyStatus, KeyPool, parseApiKeys } from "./keyPool";
+import { probeKeys } from "./keyProbe";
 
 /** Typing and dragging both fire onChange per keystroke or per pixel. */
 const SAVE_DEBOUNCE_MS = 300;
@@ -40,6 +41,7 @@ export const DEFAULT_SETTINGS: JevTaggerSettings = {
 export class JevTaggerSettingTab extends PluginSettingTab {
 	plugin: JevTaggerPlugin;
 	private saveTimer = 0;
+	private testController: AbortController | null = null;
 
 	constructor(app: App, plugin: JevTaggerPlugin) {
 		super(app, plugin);
@@ -81,9 +83,20 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		void this.plugin.saveSettings();
 	}
 
+	private abortTest() {
+		if (!this.testController) return;
+		this.testController.abort();
+		this.testController = null;
+	}
+
+	hide(): void {
+		this.flushSave();
+		this.abortTest();
+	}
+
 	private renderModels(container: HTMLElement) {
 		const tr = (key: TranslationKey, params?: Record<string, string | number>) => t(this.plugin.settings.language, key, params);
-		new Setting(container).setHeading().setName(tr("model.heading")).setDesc(tr("model.desc"));
+		new Setting(container).setHeading().setName(tr("model.heading"));
 		const panel = container.createDiv({ cls: "jev-model-panel" });
 		const activeProvider = this.plugin.settings.provider || "typesafe";
 		const profile = this.plugin.activeModel;
@@ -91,7 +104,6 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		// 1. Model Provider Dropdown
 		new Setting(panel)
 			.setName(tr("model.provider"))
-			.setDesc(tr("model.providerDesc"))
 			.addDropdown(dropdown => {
 				dropdown.addOption("typesafe", "TypeSafe");
 				dropdown.addOption("openrouter", "OpenRouter");
@@ -108,7 +120,6 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		const defaultModel = PROVIDERS[activeProvider]?.model || "jev-latest";
 		new Setting(panel)
 			.setName(tr("model.id"))
-			.setDesc(tr("model.idDesc"))
 			.addText(text => {
 				text.setPlaceholder(defaultModel)
 					.setValue(profile.model)
@@ -121,24 +132,41 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 					});
 			});
 
-		// 3. API Key (supports single key, comma/line separated keys, and expandable batch import)
+		// 3. API Key (supports single key, comma/line separated keys, paste batch import, and connection test)
 		let keyInput: HTMLInputElement;
 		let isRevealed = false;
 		let isBatchOpen = false;
+		let isTesting = false;
+		let batchBtnEl: HTMLElement | undefined;
+		let testBtn: ExtraButtonComponent;
+		let testBtnEl: HTMLElement | undefined;
 		const currentKeys = this.poolKeys();
 		const defaultPlaceholder = activeProvider === "openrouter" ? "sk-or-v1-..., sk-or-v2-..." : "apikey_1, apikey_2...";
 
-		const keySetting = new Setting(panel)
-			.setName(tr("model.key"))
-			.setDesc(tr("model.keyDesc"));
+		const keySetting = new Setting(panel).setName(tr("model.key"));
 
 		const countHintEl = keySetting.descEl.createDiv({ cls: "jev-key-count-hint" });
+		const testStatusEl = keySetting.descEl.createDiv({ cls: "jev-key-test-status is-hidden" });
+		const syncKeyDescVisibility = () => {
+			const hasCount = !!countHintEl.textContent;
+			const hasStatus = !testStatusEl.hasClass("is-hidden") && !!testStatusEl.textContent;
+			keySetting.descEl.toggleClass("is-hidden", !hasCount && !hasStatus);
+		};
 		const updateCountHint = (count: number) => {
-			if (count > 1) {
-				countHintEl.setText(tr("model.keyCount", { count }));
+			countHintEl.setText(count > 1 ? tr("model.keyCount", { count }) : "");
+			syncKeyDescVisibility();
+		};
+		const updateTestStatus = (text: string, state?: "pending" | "success" | "error") => {
+			testStatusEl.removeClass("is-pending", "is-success", "is-error");
+			if (!text) {
+				testStatusEl.setText("");
+				testStatusEl.addClass("is-hidden");
 			} else {
-				countHintEl.setText("");
+				testStatusEl.setText(text);
+				testStatusEl.removeClass("is-hidden");
+				if (state) testStatusEl.addClass(`is-${state}`);
 			}
+			syncKeyDescVisibility();
 		};
 		updateCountHint(currentKeys.length);
 
@@ -148,6 +176,101 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		const updateBatchCount = (count: number) => {
 			if (batchCountEl) {
 				batchCountEl.setText(tr("model.keyCount", { count }));
+			}
+		};
+
+		const runConnectionTest = async () => {
+			if (isTesting) return;
+			this.flushSave();
+			this.plugin.syncActiveModel();
+			this.plugin.syncKeyPool();
+			const keys = this.poolKeys();
+			if (!keys.length) {
+				const msg = tr("model.keyEmptyNotice");
+				updateTestStatus(msg, "error");
+				new Notice(msg);
+				return;
+			}
+
+			isTesting = true;
+			testBtn.setDisabled(true);
+			testBtnEl?.addClass("is-testing");
+			testBtn.setIcon("loader");
+			updateTestStatus(tr("model.keyTesting"), "pending");
+
+			const controller = this.plugin.createController();
+			this.testController = controller;
+			const activeProfile = { ...this.plugin.activeModel };
+
+			try {
+				validateProfile(activeProfile);
+				if (keys.length === 1) {
+					const started = Date.now();
+					try {
+						const detected = await new ModelClient(activeProfile, new KeyPool([keys[0]])).detect(controller.signal);
+						const latency = Date.now() - started;
+						this.plugin.keyPool.record(keys[0], "healthy", latency, 200);
+						const msg = tr("model.keyTestSuccessSingle", {
+							model: detected.model || activeProfile.model,
+							latency,
+						});
+						updateTestStatus(msg, "success");
+						new Notice(msg);
+					} catch (err) {
+						const failure = err instanceof ModelError ? err : new ModelError("network");
+						const status = failure.code === "http" ? classifyStatus(failure.status) : "unknown";
+						this.plugin.keyPool.record(keys[0], status, Date.now() - started, failure.status);
+						if (failure.code === "cancelled") return;
+						const msg = tr("model.keyTestFailed", { reason: this.plugin.errorText(failure) });
+						updateTestStatus(msg, "error");
+						new Notice(msg);
+					}
+				} else {
+					const served = await probeKeys(activeProfile, this.plugin.keyPool, controller.signal);
+					if (controller.signal.aborted) return;
+					const summary = this.plugin.keyPool.summary();
+					if (summary.healthy > 0) {
+						const model = served || activeProfile.model;
+						const msg = summary.healthy === summary.total
+							? tr("model.keyTestSuccessPool", {
+								healthy: summary.healthy,
+								total: summary.total,
+								model,
+								latency: summary.avgLatencyMs,
+							})
+							: tr("model.keyTestPartialPool", {
+								healthy: summary.healthy,
+								total: summary.total,
+								unavailable: summary.total - summary.healthy,
+								model,
+								latency: summary.avgLatencyMs,
+							});
+						updateTestStatus(msg, "success");
+						new Notice(msg);
+					} else {
+						const firstHttp = keys
+							.map(k => this.plugin.keyPool.state(k).lastStatus)
+							.find(code => code > 0);
+						const reason = firstHttp
+							? this.plugin.errorText(new ModelError("http", firstHttp))
+							: this.plugin.errorText(new ModelError("network"));
+						const msg = tr("model.keyTestFailedPool", { total: summary.total, reason });
+						updateTestStatus(msg, "error");
+						new Notice(msg);
+					}
+				}
+			} catch (err) {
+				if (controller.signal.aborted) return;
+				const msg = tr("model.keyTestFailed", { reason: this.plugin.errorText(err) });
+				updateTestStatus(msg, "error");
+				new Notice(msg);
+			} finally {
+				this.plugin.releaseController(controller);
+				if (this.testController === controller) this.testController = null;
+				isTesting = false;
+				testBtn.setDisabled(false);
+				testBtnEl?.removeClass("is-testing");
+				testBtn.setIcon("plug-zap");
 			}
 		};
 
@@ -164,6 +287,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 						this.plugin.settings.apiKeys[this.plugin.settings.provider] = parsed;
 						this.saveSoon();
 						updateCountHint(parsed.length);
+						updateTestStatus("");
 						if (batchTextarea) batchTextarea.value = parsed.join("\n");
 						updateBatchCount(parsed.length);
 					});
@@ -181,6 +305,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 								if (batchTextarea) batchTextarea.value = merged.join("\n");
 								await this.setPoolKeys(merged);
 								updateCountHint(merged.length);
+								updateTestStatus("");
 								updateBatchCount(merged.length);
 								new Notice(tr("model.keyClipboardImported", { count: incoming.length, total: merged.length }));
 							})();
@@ -198,10 +323,11 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 						button.setIcon(isRevealed ? "eye" : "eye-off");
 					});
 			})
-			.addButton(button => {
+			.addExtraButton(button => {
+				batchBtnEl = button.extraSettingsEl ?? (button as unknown as { el?: HTMLElement }).el;
 				button
-					.setButtonText(tr("model.keyBatchButton"))
-					.setTooltip(tr("model.keyBatchTitle"))
+					.setIcon("clipboard-paste")
+					.setTooltip(tr("model.keyBatchButton"))
 					.onClick(() => {
 						isBatchOpen = !isBatchOpen;
 						if (isBatchOpen) {
@@ -209,11 +335,22 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 							batchTextarea.value = this.poolKeys().join("\n");
 							updateBatchCount(this.poolKeys().length);
 							batchTextarea.focus();
-							button.setCta();
+							batchBtnEl?.addClass("is-active");
 						} else {
 							batchContainer.addClass("is-hidden");
-							button.removeCta();
+							batchBtnEl?.removeClass("is-active");
 						}
+					});
+			})
+			.addExtraButton(button => {
+				testBtn = button;
+				testBtnEl = button.extraSettingsEl ?? (button as unknown as { el?: HTMLElement }).el;
+				testBtnEl?.addClass("jev-key-test-btn");
+				button
+					.setIcon("plug-zap")
+					.setTooltip(tr("model.keyTestButton"))
+					.onClick(() => {
+						void runConnectionTest();
 					});
 			});
 
@@ -240,6 +377,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 			this.saveSoon();
 			keyInput.value = parsed.join(", ");
 			updateCountHint(parsed.length);
+			updateTestStatus("");
 			updateBatchCount(parsed.length);
 		});
 
@@ -247,7 +385,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 
 		const pasteBtn = batchActions.createEl("button", {
 			cls: "mod-cta jev-key-batch-btn",
-			text: `📋 ${tr("model.keyBatchPaste")}`,
+			text: tr("model.keyBatchPaste"),
 		});
 		pasteBtn.onclick = async () => {
 			try {
@@ -267,6 +405,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 				await this.setPoolKeys(merged);
 				keyInput.value = merged.join(", ");
 				updateCountHint(merged.length);
+				updateTestStatus("");
 				updateBatchCount(merged.length);
 				new Notice(tr("model.keyClipboardImported", { count: incoming.length, total: merged.length }));
 			} catch {
@@ -276,7 +415,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 
 		const copyBtn = batchActions.createEl("button", {
 			cls: "jev-key-batch-btn",
-			text: `📑 ${tr("model.keyBatchCopy")}`,
+			text: tr("model.keyBatchCopy"),
 		});
 		copyBtn.onclick = async () => {
 			const keys = this.poolKeys();
@@ -301,6 +440,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 			await this.setPoolKeys([]);
 			keyInput.value = "";
 			updateCountHint(0);
+			updateTestStatus("");
 			updateBatchCount(0);
 		};
 
@@ -311,8 +451,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		closeBtn.onclick = () => {
 			isBatchOpen = false;
 			batchContainer.addClass("is-hidden");
-			const batchBtnEl = keySetting.controlEl.querySelector("button:not(.clickable-icon)") as HTMLElement;
-			if (batchBtnEl) batchBtnEl.removeClass("mod-cta");
+			batchBtnEl?.removeClass("is-active");
 		};
 
 		panel.querySelectorAll<HTMLElement>(".setting-item").forEach(row => {
@@ -357,6 +496,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 
 	display(): void {
 		this.flushSave();
+		this.abortTest();
 		const scrollSnapshots = this.getScrollSnapshots();
 		const { containerEl } = this;
 		containerEl.empty();
@@ -376,7 +516,6 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		// Language
 		new Setting(containerEl)
 			.setName(t(lang, "settings.language.name"))
-			.setDesc(t(lang, "settings.language.desc"))
 			.addDropdown((dropdown) => {
 				dropdown.selectEl.setAttribute("aria-label", t(lang, "settings.language.name"));
 				LANGUAGES.forEach((key) => {
@@ -391,8 +530,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 
 		// Threshold Setting with real-time percentage badge
 		const thresholdSetting = new Setting(containerEl)
-			.setName(t(lang, "settings.threshold.name"))
-			.setDesc(t(lang, "settings.threshold.desc"));
+			.setName(t(lang, "settings.threshold.name"));
 
 		const currentPct = Math.round(this.plugin.settings.confidenceThreshold * 100);
 		const badgeEl = thresholdSetting.controlEl.createSpan({
@@ -417,9 +555,8 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		// 3. Batch Actions & Maintenance
 		new Setting(containerEl).setHeading().setName(t(lang, "settings.section.actions"));
 
-		new Setting(containerEl)
+		const batchSetting = new Setting(containerEl)
 			.setName(t(lang, "settings.batch.name"))
-			.setDesc(t(lang, "settings.batch.desc"))
 			.addButton((btn) =>
 				btn
 					.setButtonText(t(lang, "settings.batch.button"))
@@ -431,7 +568,6 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName(t(lang, "settings.sync.name"))
-			.setDesc(t(lang, "settings.sync.desc"))
 			.addButton((btn) =>
 				btn.setButtonText(t(lang, "settings.sync.button")).onClick(async () => {
 					await this.plugin.detectAndSyncVaultTags();
@@ -439,11 +575,24 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 				})
 			);
 
-		// 4. Tag Criteria Library
+		// 4. Tag Library
 		new Setting(containerEl)
 			.setHeading()
-			.setName(t(lang, "settings.section.tags"))
-			.setDesc(t(lang, "settings.tagLibrary.desc"));
+			.setName(t(lang, "settings.section.tags"));
+
+		const tagSection = containerEl.createDiv({ cls: "jev-tag-library-section" });
+		const alignTagSection = () => {
+			if (typeof window.getComputedStyle !== "function") return;
+			const style = window.getComputedStyle(batchSetting.settingEl);
+			tagSection.style.marginLeft = style.marginLeft;
+			tagSection.style.marginRight = style.marginRight;
+			tagSection.style.paddingLeft = style.paddingLeft;
+			tagSection.style.paddingRight = style.paddingRight;
+		};
+		alignTagSection();
+		if (typeof window.requestAnimationFrame === "function") {
+			window.requestAnimationFrame(alignTagSection);
+		}
 
 		const tags = this.plugin.settings.tags;
 		const totalTags = tags.length;
@@ -452,7 +601,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 			const enabledCount = tags.filter((tag) => tag.enabled).length;
 
 			// Toolbar with stats & bulk toggle buttons
-			const toolbar = containerEl.createDiv({ cls: "jev-tag-toolbar" });
+			const toolbar = tagSection.createDiv({ cls: "jev-tag-toolbar" });
 			const statsEl = toolbar.createDiv({
 				cls: "jev-tag-stats",
 				text: t(lang, "settings.tagLibrary.stats", { total: totalTags, enabled: enabledCount }),
@@ -510,7 +659,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 			};
 
 			// Card Grid
-			const tagGrid = containerEl.createDiv({ cls: "jev-tag-library-grid" });
+			const tagGrid = tagSection.createDiv({ cls: "jev-tag-library-grid" });
 			tags.forEach((tag, index) => {
 				const tagCard = tagGrid.createDiv({
 					cls: `jev-tag-card ${tag.enabled ? "is-enabled" : "is-disabled"}`,
@@ -527,14 +676,15 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 					nameEl.title = tag.instructions;
 				}
 
-				// Right: Toggle and Delete. A plain checkbox and two buttons, because
-				// a full Setting component per tag made a large library rebuild
-				// dozens of nested nodes just to show one switch. Editing is already
-				// reachable by clicking the tag name, so there is no pencil here.
+				// Right: Enable toggle, Edit button, and Delete button.
 				const controls = tagCard.createDiv({ cls: "jev-tag-card-toggle" });
 				const toggle = controls.createEl("input", {
 					cls: "jev-tag-switch",
-					attr: { type: "checkbox", "aria-label": `#${tag.name}` },
+					attr: {
+						type: "checkbox",
+						"aria-label": `${t(lang, "settings.tagLibrary.enableTooltip")}: #${tag.name}`,
+						title: t(lang, "settings.tagLibrary.enableTooltip"),
+					},
 				});
 				toggle.checked = tag.enabled;
 				toggle.onchange = () => {
@@ -549,6 +699,20 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 						t(lang, "settings.tagLibrary.stats", { total: totalTags, enabled: updatedEnabled })
 					);
 				};
+
+				const editBtn = controls.createEl("button", {
+					cls: "jev-tag-edit clickable-icon",
+					attr: {
+						type: "button",
+						"aria-label": t(lang, "settings.tagLibrary.editTooltip"),
+						title: t(lang, "settings.tagLibrary.editTooltip"),
+					},
+				});
+				setIcon(editBtn, "pencil");
+				editBtn.onclick = () => {
+					new TagModal(this.app, this.plugin, tag, () => this.display()).open();
+				};
+
 				const remove = controls.createEl("button", {
 					cls: "jev-tag-delete clickable-icon",
 					attr: {
@@ -566,7 +730,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 			});
 		} else {
 			// Empty state guidance card
-			const emptyEl = containerEl.createDiv({ cls: "jev-tag-empty-state" });
+			const emptyEl = tagSection.createDiv({ cls: "jev-tag-empty-state" });
 			emptyEl.createDiv({
 				cls: "jev-tag-empty-text",
 				text: t(lang, "settings.tagLibrary.empty"),

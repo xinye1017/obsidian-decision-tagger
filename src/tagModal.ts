@@ -1,4 +1,4 @@
-import { App, Modal, Notice, Setting } from "obsidian";
+import { App, Modal, Notice, Setting, setIcon } from "obsidian";
 import type JevTaggerPlugin from "./main";
 import type { TagDefinition } from "./jevClient";
 import { t } from "./i18n";
@@ -15,8 +15,22 @@ export class TagModal extends Modal {
 		this.onSaved = onSaved;
 	}
 
+	private addHelpIcon(setting: Setting, tooltip: string) {
+		setting.nameEl.addClass("jev-label-with-help");
+		const iconEl = setting.nameEl.createSpan({
+			cls: "jev-help-icon",
+			attr: {
+				"aria-label": tooltip,
+				tabindex: "0",
+				role: "img",
+			},
+		});
+		setIcon(iconEl, "help-circle");
+	}
+
 	onOpen() {
 		const { contentEl } = this;
+		contentEl.addClass("jev-tag-modal");
 		const lang = this.plugin.settings.language;
 		const isEdit = !!this.tag;
 
@@ -30,33 +44,21 @@ export class TagModal extends Modal {
 		let instructions = this.tag ? this.tag.instructions : "";
 		let matchCriteria = this.tag ? this.tag.matchCriteria : "";
 		let otherCriteria = this.tag ? this.tag.otherCriteria : "";
-		const affected = isEdit ? this.plugin.notesWithTag(this.tag!.name).length : 0;
 
 		// 1. Tag Name
-		const nameSetting = new Setting(contentEl)
+		new Setting(contentEl)
 			.setName(t(lang, "tagModal.name"))
-			.setDesc(t(lang, "tagModal.nameDesc"));
-
-		nameSetting.addText((text) => {
-			text.setPlaceholder(t(lang, "tagModal.namePlaceholder"))
-				.setValue(name)
-				.onChange((val) => {
-					name = val;
-				});
-		});
-
-		// Renaming applies to the whole vault, so say so before the save click.
-		if (isEdit && affected) {
-			nameSetting.settingEl.createDiv({
-				cls: "jev-modal-hint",
-				text: t(lang, "tagModal.renameHint", { notes: affected }),
+			.addText((text) => {
+				text.setPlaceholder(t(lang, "tagModal.namePlaceholder"))
+					.setValue(name)
+					.onChange((val) => {
+						name = val;
+					});
 			});
-		}
 
 		// 2. Instructions / Question
-		new Setting(contentEl)
+		const instructionsSetting = new Setting(contentEl)
 			.setName(t(lang, "tagModal.instructions"))
-			.setDesc(t(lang, "tagModal.instructionsDesc"))
 			.addTextArea((ta) => {
 				ta.setPlaceholder(t(lang, "tagModal.instructionsPlaceholder"))
 					.setValue(instructions)
@@ -66,11 +68,11 @@ export class TagModal extends Modal {
 				ta.inputEl.rows = 2;
 				ta.inputEl.addClass("jev-modal-textarea");
 			});
+		this.addHelpIcon(instructionsSetting, t(lang, "tagModal.instructionsDesc"));
 
 		// 3. Match Criteria
-		new Setting(contentEl)
+		const matchSetting = new Setting(contentEl)
 			.setName(t(lang, "tagModal.matchCriteria"))
-			.setDesc(t(lang, "tagModal.matchCriteriaDesc"))
 			.addTextArea((ta) => {
 				ta.setPlaceholder(t(lang, "tagModal.matchCriteriaPlaceholder"))
 					.setValue(matchCriteria)
@@ -80,11 +82,11 @@ export class TagModal extends Modal {
 				ta.inputEl.rows = 2;
 				ta.inputEl.addClass("jev-modal-textarea");
 			});
+		this.addHelpIcon(matchSetting, t(lang, "tagModal.matchCriteriaDesc"));
 
 		// 4. Other Criteria
-		new Setting(contentEl)
+		const otherSetting = new Setting(contentEl)
 			.setName(t(lang, "tagModal.otherCriteria"))
-			.setDesc(t(lang, "tagModal.otherCriteriaDesc"))
 			.addTextArea((ta) => {
 				ta.setPlaceholder(t(lang, "tagModal.otherCriteriaPlaceholder"))
 					.setValue(otherCriteria)
@@ -94,6 +96,7 @@ export class TagModal extends Modal {
 				ta.inputEl.rows = 2;
 				ta.inputEl.addClass("jev-modal-textarea");
 			});
+		this.addHelpIcon(otherSetting, t(lang, "tagModal.otherCriteriaDesc"));
 
 		// 5. Buttons
 		const btnContainer = contentEl.createDiv({ cls: "modal-button-container" });

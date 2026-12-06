@@ -87,10 +87,18 @@ button.jev-scope-toggle:hover, .jev-scope-toggle:hover { background: var(--backg
 .jev-model-panel .setting-item { gap: 16px; }
 .jev-model-panel .setting-item-info { min-width: 0; }
 .jev-model-panel .setting-item-control { flex: 0 1 62%; flex-wrap: nowrap; justify-content: flex-end; gap: 8px; }
+.jev-model-panel .setting-item-control > button, .jev-model-panel .setting-item-control > .clickable-icon { flex: 0 0 auto; }
 .jev-model-panel select { max-width: 100%; text-overflow: ellipsis; }
 .jev-model-panel input[type=text], .jev-model-panel input[type=password] { width: 100%; min-width: 0; font-family: var(--font-monospace); font-size: 12px; }
 .jev-key-count-hint { font-size: 12px; color: var(--text-accent); margin-top: 4px; }
 .jev-key-count-hint:empty { display: none; }
+.jev-key-test-status { font-size: 12px; margin-top: 4px; line-height: 1.4; }
+.jev-key-test-status.is-pending { color: var(--text-muted); }
+.jev-key-test-status.is-success { color: var(--text-accent); }
+.jev-key-test-status.is-error { color: var(--text-error); }
+.jev-model-panel .clickable-icon.is-active { color: var(--text-accent); background-color: var(--background-modifier-hover); }
+@keyframes jev-spin { to { transform: rotate(360deg); } }
+.jev-key-test-btn.is-testing .svg-icon { animation: jev-spin 1s linear infinite; }
 .jev-key-batch-container { margin: 8px 0 16px; padding: 12px 14px; background: var(--background-secondary); border: 1px solid var(--background-modifier-border); border-radius: 8px; }
 .jev-key-batch-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 12px; color: var(--text-muted); }
 .jev-key-batch-title { font-weight: 500; }
@@ -100,6 +108,7 @@ button.jev-scope-toggle:hover, .jev-scope-toggle:hover { background: var(--backg
 .jev-key-batch-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
 .jev-key-batch-btn { font-size: 12px; padding: 4px 10px; }
 .jev-threshold-badge { color: var(--text-accent); font-size: 13px; font-variant-numeric: tabular-nums; font-weight: 600; min-width: 40px; }
+.jev-tag-library-section { box-sizing: border-box; }
 .jev-tag-toolbar { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: 10px; margin: 14px 0; }
 .jev-tag-stats { color: var(--text-muted); font-size: 12px; }
 .jev-tag-toolbar-buttons { display: flex; gap: 8px; }
@@ -120,13 +129,19 @@ button.jev-scope-toggle:hover, .jev-scope-toggle:hover { background: var(--backg
 .jev-tag-card-toggle .setting-item { border: 0; padding: 0; }
 .jev-tag-card-toggle .setting-item-info { display: none; }
 .jev-tag-card-toggle .setting-item-control { margin: 0; gap: 4px; }
-.jev-tag-card-toggle { display: flex; align-items: center; gap: 6px; }
-.jev-tag-switch { accent-color: var(--interactive-accent); cursor: pointer; margin: 0; }
-.jev-tag-delete { opacity: 0; transition: opacity 120ms ease; }
-.jev-tag-card:hover .jev-tag-delete, .jev-tag-delete:focus-visible { opacity: 1; }
+.jev-tag-card-toggle { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.jev-tag-switch { accent-color: var(--interactive-accent); cursor: pointer; margin: 0 2px 0 0; }
+.jev-tag-edit, .jev-tag-delete { opacity: 0.78; transition: opacity 120ms ease, color 120ms ease; }
+.jev-tag-card:hover .jev-tag-edit, .jev-tag-card:hover .jev-tag-delete, .jev-tag-edit:focus-visible, .jev-tag-delete:focus-visible { opacity: 1; }
+.jev-tag-edit:hover { color: var(--text-normal); }
 .jev-tag-delete:hover { color: var(--text-error); }
 .jev-tag-empty-state { padding: 24px 12px; text-align: center; font-size: 13px; color: var(--text-muted); line-height: 1.6; background: var(--background-secondary); border-radius: 8px; }
 .jev-tag-empty-buttons { display: flex; gap: 10px; justify-content: center; margin-top: 14px; }
+.jev-tag-modal .setting-item-description:empty, .jev-settings-container .setting-item-description:empty { display: none; }
+.jev-label-with-help { display: inline-flex; align-items: center; gap: 6px; }
+.jev-help-icon { display: inline-flex; align-items: center; color: var(--text-muted); opacity: 0.75; }
+.jev-help-icon:hover, .jev-help-icon:focus-visible { color: var(--text-normal); opacity: 1; }
+.jev-help-icon .svg-icon { width: 14px; height: 14px; }
 .jev-modal-textarea { width: 100%; resize: vertical; font-family: inherit; font-size: 13px; }
 .jev-modal-hint { margin-top: 4px; color: var(--text-muted); font-size: 12px; line-height: 1.5; }
 .jev-modal-shell :focus-visible, .jev-settings-container :focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 3px; }
@@ -151,7 +166,7 @@ button.jev-scope-toggle:hover, .jev-scope-toggle:hover { background: var(--backg
  .jev-tag-delete { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
- .jev-native-progress, .jev-native-progress::-webkit-progress-value { animation: none; transition: none; }
+ .jev-native-progress, .jev-native-progress::-webkit-progress-value, .jev-key-test-btn.is-testing .svg-icon { animation: none; transition: none; }
 }
 
 @container (max-width: 540px) {
