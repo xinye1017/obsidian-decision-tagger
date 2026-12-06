@@ -11,7 +11,8 @@ proto.createDiv = function(options: any) { return this.createEl('div', typeof op
 proto.createSpan = function(options: any) { return this.createEl('span', options); };
 proto.empty = function() { this.replaceChildren(); };
 proto.setText = function(text: string) { this.textContent = text; };
-proto.addClass = function(name: string) { this.classList.add(name); };
+proto.addClass = function(name: string) { this.classList.add(name); }
+proto.removeClass = function(name: string) { this.classList.remove(name); };
 proto.toggleClass = function(name: string, active: boolean) { this.classList.toggle(name, active); };
 export class App {}
 export class TFile { extension = 'md'; constructor(public path: string, public basename: string) {} }
@@ -21,7 +22,7 @@ export class TFolder {
  get name() { return this.path.split('/').pop() || '/'; }
 }
 export class Plugin {}
-const ICONS: Record<string, string> = { folder: '▸', 'folder-open': '▾', 'corner-up-left': '↰', 'chevron-down': '⌄', 'chevron-up': '⌃' };
+const ICONS: Record<string, string> = { folder: '▸', 'folder-open': '▾', 'corner-up-left': '↰', 'chevron-down': '⌄', 'chevron-up': '⌃', 'trash-2': '✕', 'more-horizontal': '⋯' };
 export const setIcon = (parent: HTMLElement, icon: string) => { const node = document.createElement('span'); node.className = 'svg-icon'; node.textContent = ICONS[icon] ?? '•'; parent.append(node); };
 export class Notice { constructor(public text: string) { document.querySelector('#notice')!.textContent = text; } }
 export const getAllTags = (cache: any) => cache?.tags || [];

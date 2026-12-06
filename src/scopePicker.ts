@@ -37,21 +37,28 @@ export class ScopePicker {
 		if (disabled) this.close();
 		this.el.classList.toggle("is-disabled", disabled);
 		this.el.querySelectorAll<HTMLButtonElement>("button").forEach(button => { button.disabled = disabled; });
-		this.el.querySelector(".jev-scope-toggle")?.setAttribute("aria-disabled", String(disabled));
+		const toggle = this.el.querySelector<HTMLButtonElement>(".jev-scope-toggle");
+		if (toggle) {
+			toggle.disabled = disabled;
+			toggle.setAttribute("aria-disabled", String(disabled));
+		}
 	}
 
 	close(): void {
 		if (!this.open) return;
 		this.open = false;
 		document.removeEventListener("click", this.onDocClick);
+		document.removeEventListener("touchend", this.onDocClick);
 		document.removeEventListener("keydown", this.onDocKeydown);
 		this.render();
 	}
 
-	private onDocClick = (e: MouseEvent) => {
-		if (!this.el.contains(e.target as Node)) {
-			this.close();
+	private onDocClick = (e: MouseEvent | TouchEvent) => {
+		const path = e.composedPath ? e.composedPath() : [];
+		if (path.includes(this.el) || this.el.contains(e.target as Node)) {
+			return;
 		}
+		this.close();
 	};
 
 	private onDocKeydown = (e: KeyboardEvent) => {
@@ -91,35 +98,37 @@ export class ScopePicker {
 
 	private renderToggle() {
 		const label = this.path || this.app.vault.getName();
-		const toggle = this.el.createDiv({
+		const toggle = this.el.createEl("button", {
 			cls: "jev-scope-toggle",
 			attr: {
-				role: "button",
-				tabindex: this.disabled ? "-1" : "0",
+				type: "button",
 				"aria-expanded": String(this.open),
 				"aria-disabled": String(this.disabled),
 				"aria-label": this.tr("batch.scopeToggle", { name: label }),
+				title: this.tr("batch.scopeDesc"),
 			},
 		});
+		toggle.disabled = this.disabled;
 		setIcon(toggle, this.open ? "folder-open" : "folder");
 		toggle.createSpan({ cls: "jev-scope-name", text: label });
 		toggle.createSpan({ cls: "jev-scope-count", text: this.tr("batch.scopeNotes", { count: this.countNotes(this.path) }) });
 		setIcon(toggle.createSpan({ cls: "jev-scope-caret" }), this.open ? "chevron-up" : "chevron-down");
-		const flip = () => {
+		const flip = (e: MouseEvent | TouchEvent) => {
+			e.stopPropagation();
 			if (this.disabled) return;
 			if (this.open) {
 				this.close();
 			} else {
 				this.open = true;
-				document.addEventListener("click", this.onDocClick);
-				document.addEventListener("keydown", this.onDocKeydown);
 				this.render();
+				window.setTimeout(() => {
+					document.addEventListener("click", this.onDocClick);
+					document.addEventListener("touchend", this.onDocClick);
+					document.addEventListener("keydown", this.onDocKeydown);
+				}, 0);
 			}
 		};
 		toggle.onclick = flip;
-		toggle.onkeydown = event => {
-			if (event.key === "Enter" || event.key === " ") { event.preventDefault(); flip(); }
-		};
 	}
 
 	private renderTrail(container: HTMLElement) {
@@ -153,16 +162,22 @@ export class ScopePicker {
 		if (current) {
 			trail.createSpan({ cls: "jev-scope-crumb is-current", text: label });
 		} else {
-			const crumb = trail.createEl("button", { cls: "jev-scope-crumb", text: label });
-			crumb.onclick = () => this.enter(path);
+			const crumb = trail.createEl("button", { cls: "jev-scope-crumb", text: label, attr: { type: "button" } });
+			crumb.onclick = (e: MouseEvent) => {
+				e.stopPropagation();
+				this.enter(path);
+			};
 		}
 	}
 
 	private pick(row: HTMLElement, icon: string, label: string, meta: string, onPick: () => void) {
-		const button = row.createEl("button", { cls: "jev-scope-pick" });
+		const button = row.createEl("button", { cls: "jev-scope-pick", attr: { type: "button" } });
 		setIcon(button, icon);
 		button.createSpan({ cls: "jev-scope-name", text: label });
 		if (meta) button.createSpan({ cls: "jev-scope-count", text: meta });
-		button.onclick = onPick;
+		button.onclick = (e: MouseEvent) => {
+			e.stopPropagation();
+			onPick();
+		};
 	}
 }

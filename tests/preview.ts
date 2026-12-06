@@ -36,7 +36,11 @@ plugin.evaluateFile = async (file, session, signal, stage) => {
  if (file.basename.includes('本周')) throw new Error('模拟服务暂时不可用');
  return tags.map((tag, index) => ({ tagName: tag.name, probability: [0.96, 0.87, 0.76, 0.58, 0.32, 0.21, 0.12, 0.04][index], confidence: .9, isMatch: index < 3, description: ['内容主要围绕 AI 工作流的构建与模型决策。', '涉及知识的组织方式和高效检索。', '包含信息层级与交互设计的讨论。'][index] || '与笔记主题的关联较弱。' }));
 };
-plugin.addTagToFile = async () => { await new Promise(resolve => setTimeout(resolve, 180)); return true; };
+plugin.applyTagPlan = async (_file: any, plan: any) => {
+ await new Promise(resolve => setTimeout(resolve, 180));
+ return { added: [...plan.add], removed: [...plan.remove], modified: plan.add.length + plan.remove.length > 0 };
+};
+plugin.readFileTags = async () => ['人工智能', '知识管理', '阅读'];
 let current: any;
 function open(kind: string) {
  current?.onClose?.();

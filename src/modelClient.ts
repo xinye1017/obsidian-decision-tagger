@@ -248,19 +248,21 @@ const DETECTION_STATE = { title: "Connection test", content_start: "This note de
 export class ModelClient {
 	readonly profile: ModelProfile;
 	readonly pool: KeyPool;
+	/**
+	 * The serialised `questions` block for one tag set. Every note in a batch
+	 * asks the same questions, so a long run would otherwise rebuild and
+	 * re-stringify identical JSON once per note; here it is built once and
+	 * spliced into each request body.
+	 */
+	private questionsCache: { key: string; json: string } | null = null;
 	/** An empty pool sends unauthenticated requests, which keyless local services accept. */
 	constructor(profile: ModelProfile, pool: KeyPool = new KeyPool()) {
 		this.profile = { ...profile };
 		this.pool = pool;
 	}
 
-	private modelField(): Record<string, string> {
-		const model = this.profile.model.trim();
-		return model ? { model } : {};
-	}
-
 	// requestUrl cannot abort its transport. Cancellation/timeout discard late responses.
-	private sendOnce(body: Record<string, unknown>, key: string | null, signal?: AbortSignal): Promise<DecisionResponse> {
+	private sendOnce(body: string, key: string | null, signal?: AbortSignal): Promise<DecisionResponse> {
 		return new Promise<DecisionResponse>((resolve, reject) => {
 			let settled = false;
 			const timer = window.setTimeout(() => finish(new ModelError("timeout")), 60_000);
@@ -278,7 +280,7 @@ export class ModelClient {
 				return requestUrl({
 					url: resolveEndpoint(this.profile), method: "POST", throw: false,
 					headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-					body: JSON.stringify(body),
+					body,
 				});
 			}).then(response => {
 				if (settled) return;
@@ -293,7 +295,7 @@ export class ModelClient {
 	 * the key that served it and the request moves on to the next account, so one
 	 * rate limited, exhausted or dead account cannot block the pool.
 	 */
-	private async post(body: Record<string, unknown>, signal?: AbortSignal): Promise<DecisionResponse> {
+	private async post(body: string, signal?: AbortSignal): Promise<DecisionResponse> {
 		validateProfile(this.profile);
 		if (signal?.aborted) throw new ModelError("cancelled");
 		const anonymous = this.pool.size === 0;
@@ -328,20 +330,39 @@ export class ModelClient {
 		if (!enabled.length) return [];
 		const isNoul = isNoulProvider(this.profile);
 		const formattedState = isNoul ? formatStateAsString(state) : state;
-		const questions = Object.fromEntries(enabled.map(tag => [
-			`q_${tag.name}`,
-			isNoul ? {
-				type: "noul",
-				instructions: tag.instructions,
-				criteria: { true: tag.matchCriteria, false: tag.otherCriteria },
-			} : {
-				type: "choice",
-				instructions: tag.instructions,
-				criteria: { match: tag.matchCriteria, other: tag.otherCriteria },
-			}
-		]));
-		const data = await this.post({ ...this.modelField(), state: formattedState, questions }, signal);
+		const body = this.body(formattedState, this.questions(enabled, isNoul));
+		const data = await this.post(body, signal);
 		return parseResults(data, enabled);
+	}
+
+	/** The questions for one tag set, serialised only when the set actually changes. */
+	private questions(enabled: TagDefinition[], isNoul: boolean): string {
+		const key = `${isNoul ? "noul" : "choice"}|${enabled.map(tag => `${tag.name}\u0000${tag.instructions}\u0000${tag.matchCriteria}\u0000${tag.otherCriteria}`).join("\u0001")}`;
+		if (this.questionsCache?.key !== key) {
+			const built = Object.fromEntries(enabled.map(tag => [
+				`q_${tag.name}`,
+				isNoul ? {
+					type: "noul",
+					instructions: tag.instructions,
+					criteria: { true: tag.matchCriteria, false: tag.otherCriteria },
+				} : {
+					type: "choice",
+					instructions: tag.instructions,
+					criteria: { match: tag.matchCriteria, other: tag.otherCriteria },
+				}
+			]));
+			this.questionsCache = { key, json: JSON.stringify(built) };
+		}
+		return this.questionsCache.json;
+	}
+
+	/** The `model` field as JSON, empty when the profile leaves it to the provider. */
+	private body(state: unknown, questions: string): string {
+		const fields: string[] = [];
+		const model = this.profile.model.trim();
+		if (model) fields.push(`"model":${JSON.stringify(model)}`);
+		fields.push(`"state":${JSON.stringify(state)}`, `"questions":${questions}`);
+		return `{${fields.join(",")}}`;
 	}
 
 	/**
@@ -351,16 +372,16 @@ export class ModelClient {
 	async detect(signal?: AbortSignal): Promise<ModelDetection> {
 		const isNoul = isNoulProvider(this.profile);
 		const state = isNoul ? "This note describes a software connection test." : DETECTION_STATE;
-		const questions = isNoul ? {
+		const questions = isNoul ? JSON.stringify({
 			q_detect: {
 				type: "noul",
 				instructions: "Is this note about software testing?",
 				criteria: { true: "Software testing", false: "Other topics" },
 			},
-		} : {
+		}) : JSON.stringify({
 			q_detect: DETECTION_QUESTION,
-		};
-		const data = await this.post({ ...this.modelField(), state, questions }, signal);
+		});
+		const data = await this.post(this.body(state, questions), signal);
 		const answer = data.answers?.q_detect;
 		if (!answer) throw new ModelError("response");
 		let probability = 0;

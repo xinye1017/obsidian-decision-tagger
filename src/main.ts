@@ -2,7 +2,8 @@ import { getAllTags, Notice, Plugin, TFile } from "obsidian";
 import { NoteEvaluationResult, TagDefinition } from "./jevClient";
 import { ModelClient, ModelError, migrateModels, isEligible, ModelProfile, PROVIDERS } from "./modelClient";
 import { KeyPool, sameKeys } from "./keyPool";
-import { splitFrontmatter, withEmptyFrontmatter } from "./frontmatter";
+import { hasFrontmatter, splitFrontmatter, withEmptyFrontmatter } from "./frontmatter";
+import { inlineTags, parseFrontmatterTags, stripInlineTag, TagPlan, tagKey } from "./tags";
 import { DEFAULT_SETTINGS, JevTaggerSettings, JevTaggerSettingTab } from "./settings";
 import { TagSuggestModal } from "./tagSuggestModal";
 import { BatchTagModal } from "./batchTagModal";
@@ -35,6 +36,13 @@ const LEGACY_DEFAULT_TAG_RULES = [
 		otherCriteria: "General software development, database administration, UI styling, or personal notes.",
 	},
 ];
+
+/** What one `applyTagPlan` call actually wrote, as opposed to what it planned. */
+export interface TagPlanResult {
+	added: string[];
+	removed: string[];
+	modified: boolean;
+}
 
 export default class JevTaggerPlugin extends Plugin {
 	settings: JevTaggerSettings;
@@ -338,122 +346,161 @@ export default class JevTaggerPlugin extends Plugin {
 	}
 
 	/**
-	 * Adds a tag to the YAML frontmatter using Obsidian's processFrontMatter.
-	 *
-	 * The empty block is created first on purpose: processFrontMatter writes
-	 * properties as plain body text into a file that has no frontmatter yet, so
-	 * without it a tag on such a note lands in the note instead of in the YAML.
+	 * Adds one tag to the note. The empty frontmatter block is created first on
+	 * purpose: processFrontMatter writes properties as plain body text into a
+	 * file that has no frontmatter yet, so without it a tag on such a note
+	 * lands in the note instead of in the YAML.
 	 */
 	public async addTagToFile(file: TFile, newTag: string): Promise<boolean> {
-		const tag = newTag.replace(/^#/, "").trim();
-		if (!tag) return false;
+		const result = await this.applyTagPlan(file, { add: [newTag], remove: [] });
+		return result.added.length > 0;
+	}
 
+	/**
+	 * Every tag a note carries today: the frontmatter list and the inline
+	 * #tags of the body. Both are read because Obsidian counts both as tags of
+	 * the note, so a classification round has to compare against both.
+	 *
+	 * The metadata cache answers this without touching the disk whenever it
+	 * already knows the note. A note the cache has not parsed yet, or a tag
+	 * shape the cache does not expose, falls back to reading the file, so the
+	 * answer is never narrower than what the file really says.
+	 */
+	public async readFileTags(file: TFile): Promise<string[]> {
+		const cached = this.cachedFileTags(file);
+		if (cached) return cached;
+		const { frontmatter, body } = splitFrontmatter(await this.app.vault.read(file));
+		const names = [...parseFrontmatterTags(frontmatter), ...inlineTags(body)];
+		const seen = new Set<string>();
+		return names.filter(name => {
+			const key = tagKey(name);
+			if (seen.has(key)) return false;
+			seen.add(key);
+			return true;
+		});
+	}
+
+	/** The cache's view of a note's tags, or null when it has none to offer. */
+	private cachedFileTags(file: TFile): string[] | null {
+		const cache = this.app.metadataCache?.getFileCache ? this.app.metadataCache.getFileCache(file) : null;
+		if (!cache) return null;
+		const tags = getAllTags(cache);
+		if (!tags) return null;
+		const seen = new Set<string>();
+		const names: string[] = [];
+		for (const raw of tags) {
+			const name = String(raw).replace(/^#/, "").trim();
+			if (!name) continue;
+			const key = tagKey(name);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			names.push(name);
+		}
+		return names;
+	}
+
+	/**
+	 * Writes one round's plan in a single pass over the note.
+	 *
+	 * The file is read once, the inline tags the plan drops are removed from
+	 * that same content, and the frontmatter additions and removals then go
+	 * through one processFrontMatter transaction. Adding and removing tag by
+	 * tag instead would re-read the file and rewrite the YAML once per tag.
+	 *
+	 * The result reports what actually landed, so a caller can count and log
+	 * real changes instead of assuming the plan was applied as written.
+	 */
+	public async applyTagPlan(file: TFile, plan: TagPlan): Promise<TagPlanResult> {
+		const additions = plan.add.map(tag => tag.replace(/^#/, "").trim()).filter(Boolean);
+		const removals = plan.remove.map(tag => tag.replace(/^#/, "").trim()).filter(Boolean);
+		if (!additions.length && !removals.length) return { added: [], removed: [], modified: false };
+
+		const added: string[] = [];
+		const removed: string[] = [];
 		const content = await this.app.vault.read(file);
-		const ready = withEmptyFrontmatter(content);
-		if (ready !== content) await this.app.vault.modify(file, ready);
+		const { frontmatter, body } = splitFrontmatter(content);
 
-		let modified = false;
-		await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
-			let currentTags: string[] = [];
-			const rawTags = frontmatter["tags"];
-			if (rawTags) {
-				if (Array.isArray(rawTags)) {
-					currentTags = rawTags.map((t) => String(t).replace(/^#/, ""));
-				} else if (typeof rawTags === "string") {
-					currentTags = rawTags.split(/[\s,]+/).map((t) => t.replace(/^#/, ""));
+		// 1. Inline tags in the body, which never touches the frontmatter block.
+		let nextBody = body;
+		for (const tag of removals) nextBody = stripInlineTag(nextBody, tag);
+		if (nextBody !== body) {
+			// Only the body changes here, so a note without a block must not gain
+			// an empty one: that would be a visible edit nobody asked for.
+			const next = frontmatter + nextBody;
+			if (next !== content) {
+				await this.app.vault.modify(file, next);
+				for (const tag of removals) removed.push(tag);
+			}
+		}
+
+		// 2. Frontmatter, in one transaction. A note without a block needs the
+		// empty block first, or processFrontMatter writes the properties as
+		// plain body text; a removal from a note without a block is skipped.
+		if (additions.length || (removals.length && hasFrontmatter(content))) {
+			const current = await this.app.vault.read(file);
+			const ready = additions.length ? withEmptyFrontmatter(current) : current;
+			if (ready !== current) await this.app.vault.modify(file, ready);
+			await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+				const written = this.writeFrontmatterTags(fm, additions, removals);
+				for (const tag of written.added) if (!added.includes(tag)) added.push(tag);
+				for (const tag of written.removed) if (!removed.includes(tag)) removed.push(tag);
+			});
+		}
+
+		return { added, removed, modified: added.length > 0 || removed.length > 0 };
+	}
+
+	/**
+	 * Applies additions and removals to the `tags` and `tag` frontmatter keys.
+	 * Returns what changed, so a plan that is already satisfied leaves the note
+	 * byte for byte identical.
+	 */
+	private writeFrontmatterTags(frontmatter: Record<string, unknown>, additions: string[], removals: string[]): { added: string[]; removed: string[] } {
+		const added: string[] = [];
+		const removed: string[] = [];
+		if (!frontmatter) return { added, removed };
+		const readKey = (key: string): string[] => {
+			const raw = frontmatter[key];
+			if (!raw) return [];
+			if (Array.isArray(raw)) return raw.map(value => String(value).replace(/^#/, "").trim());
+			if (typeof raw === "string") return raw.split(/[\s,]+/).map(value => value.replace(/^#/, "").trim()).filter(Boolean);
+			return [];
+		};
+		const removalKeys = new Set(removals.map(tagKey));
+		for (const key of ["tags", "tag"]) {
+			const current = readKey(key);
+			if (!current.length && !additions.length) continue;
+			// filter/concat keep the array's own realm, which matters when a caller
+			// hands in an array it still compares by identity after the write.
+			for (const tag of current.filter(value => removalKeys.has(tagKey(value)))) removed.push(tag);
+			const next = current.filter(value => !removalKeys.has(tagKey(value)));
+			const present = new Set(next.map(tagKey));
+			// Only `tags` receives additions: `tag` is a legacy key the note
+			// already used, and a second list would duplicate the same tags.
+			if (key === "tags") {
+				for (const tag of additions) {
+					if (present.has(tagKey(tag))) continue;
+					present.add(tagKey(tag));
+					next.push(tag);
+					added.push(tag);
 				}
 			}
-
-			if (!currentTags.includes(tag)) {
-				currentTags.push(tag);
-				modified = true;
+			if (next.length !== current.length || next.some((tag, index) => tag !== current[index])) {
+				frontmatter[key] = next;
 			}
-
-			frontmatter["tags"] = currentTags;
-		});
-
-		return modified;
+		}
+		return { added, removed };
 	}
 
 	/**
 	 * Removes a tag from the frontmatter and from the note body.
 	 *
-	 * The body is cleaned first and the frontmatter second, so the inline edit
-	 * always runs against the content that was just read. processFrontMatter is
-	 * only called for files that really have a block: on a file without one it
-	 * would write properties as plain body text, which is the mirror image of
-	 * the bug addTagToFile guards against.
+	 * Kept as the single tag entry point for callers outside a batch round;
+	 * it now goes through applyTagPlan so both paths write the same way.
 	 */
 	public async removeTagFromFile(file: TFile, tagToRemove: string): Promise<boolean> {
-		let modified = false;
-		const cleanTag = tagToRemove.replace(/^#/, "").trim();
-		if (!cleanTag) return false;
-
-		// 1. Inline tags in the body, which never touches the frontmatter block.
-		if (this.app.vault?.read && this.app.vault?.modify) {
-			try {
-				const { frontmatter, body } = splitFrontmatter(await this.app.vault.read(file));
-				const escaped = cleanTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-				const inlineRegex = new RegExp(`(^|\\s)#${escaped}(?=[\\s,，.。!！?？:：;；"'\`\\]\\)\\>\\<]|$)(?!\\/)`, "g");
-				if (inlineRegex.test(body)) {
-					const updatedBody = body.replace(inlineRegex, (_match: string, prefix: string): string => {
-						const strPrefix = String(prefix || "");
-						return strPrefix.includes("\n") ? strPrefix : "";
-					});
-					if (updatedBody !== body) {
-						await this.app.vault.modify(file, frontmatter + updatedBody);
-						modified = true;
-					}
-				}
-			} catch {
-				// Continue if file read/modify fails
-			}
-		}
-
-		// 2. Frontmatter, only when the file has one.
-		if (this.app.fileManager?.processFrontMatter && await this.hasFrontmatterBlock(file)) {
-			await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
-				if (!frontmatter) return;
-
-				const rawTags = frontmatter["tags"];
-				if (rawTags) {
-					let currentTags: string[] = [];
-					if (Array.isArray(rawTags)) {
-						currentTags = rawTags.map((t) => String(t).replace(/^#/, "").trim());
-					} else if (typeof rawTags === "string") {
-						currentTags = rawTags.split(/[\s,]+/).map((t) => t.replace(/^#/, "").trim());
-					}
-					const initialLength = currentTags.length;
-					currentTags = currentTags.filter((t) => t !== cleanTag);
-					if (currentTags.length !== initialLength) {
-						modified = true;
-						frontmatter["tags"] = currentTags;
-					}
-				}
-
-				const rawTag = frontmatter["tag"];
-				if (rawTag) {
-					let currentTags: string[] = [];
-					if (Array.isArray(rawTag)) {
-						currentTags = rawTag.map((t) => String(t).replace(/^#/, "").trim());
-					} else if (typeof rawTag === "string") {
-						currentTags = rawTag.split(/[\s,]+/).map((t) => t.replace(/^#/, "").trim());
-					}
-					const initialLength = currentTags.length;
-					currentTags = currentTags.filter((t) => t !== cleanTag);
-					if (currentTags.length !== initialLength) {
-						modified = true;
-						frontmatter["tag"] = currentTags;
-					}
-				}
-			});
-		}
-
-		return modified;
-	}
-
-	private async hasFrontmatterBlock(file: TFile): Promise<boolean> {
-		return this.app.vault?.read ? splitFrontmatter(await this.app.vault.read(file)).frontmatter !== "" : false;
+		const result = await this.applyTagPlan(file, { add: [], remove: [tagToRemove] });
+		return result.removed.length > 0;
 	}
 
 	/**
@@ -462,14 +509,12 @@ export default class JevTaggerPlugin extends Plugin {
 	 * never reported: guessing would add the tag to notes that never had it.
 	 */
 	public notesWithTag(tag: string): TFile[] {
-		const cleanTag = tag.replace(/^#/, "").trim();
+		const key = tagKey(tag);
 		return this.app.vault.getMarkdownFiles().filter(file => {
 			const cache = this.app.metadataCache?.getFileCache ? this.app.metadataCache.getFileCache(file) : null;
 			if (!cache) return false;
 			const tags = getAllTags(cache) || [];
-			return tags.some(found =>
-				found.replace(/^#/, "").trim() === cleanTag
-			);
+			return tags.some(found => tagKey(String(found)) === key);
 		});
 	}
 
@@ -497,8 +542,7 @@ export default class JevTaggerPlugin extends Plugin {
 
 		const notes = this.notesWithTag(oldName);
 		for (const file of notes) {
-			await this.removeTagFromFile(file, oldName);
-			await this.addTagToFile(file, newName);
+			await this.applyTagPlan(file, { add: [newName], remove: [oldName] });
 		}
 
 		const generated = this.generatedCriteria(target, oldName, newName);

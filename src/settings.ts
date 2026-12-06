@@ -1,4 +1,4 @@
-import { App, Modal, Notice, PluginSettingTab, Setting } from "obsidian";
+import { App, Modal, Notice, PluginSettingTab, Setting, setIcon } from "obsidian";
 import type JevTaggerPlugin from "./main";
 import type { TagDefinition } from "./jevClient";
 import { BatchTagModal } from "./batchTagModal";
@@ -6,6 +6,9 @@ import { TagModal } from "./tagModal";
 import { Language, LANGUAGES, LANGUAGE_OPTIONS, TranslationKey, t } from "./i18n";
 import { ModelProfile, ModelProvider, PROVIDERS } from "./modelClient";
 import { parseApiKeys } from "./keyPool";
+
+/** Typing and dragging both fire onChange per keystroke or per pixel. */
+const SAVE_DEBOUNCE_MS = 300;
 
 export interface JevTaggerSettings {
 	provider: ModelProvider;
@@ -36,6 +39,7 @@ export const DEFAULT_SETTINGS: JevTaggerSettings = {
 
 export class JevTaggerSettingTab extends PluginSettingTab {
 	plugin: JevTaggerPlugin;
+	private saveTimer = 0;
 
 	constructor(app: App, plugin: JevTaggerPlugin) {
 		super(app, plugin);
@@ -53,6 +57,28 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 	private async setPoolKeys(keys: string[]) {
 		this.plugin.settings.apiKeys[this.plugin.settings.provider] = keys;
 		await this.plugin.saveSettings();
+	}
+
+	/**
+	 * Persists after the user pauses instead of on every keystroke: the key
+	 * fields and the threshold slider both fire onChange continuously, and
+	 * saveData serialises the whole settings object and writes it to disk each
+	 * time. Pasting fifty keys used to mean fifty writes.
+	 */
+	private saveSoon() {
+		window.clearTimeout(this.saveTimer);
+		this.saveTimer = window.setTimeout(() => {
+			this.saveTimer = 0;
+			void this.plugin.saveSettings();
+		}, SAVE_DEBOUNCE_MS);
+	}
+
+	/** Writes anything still pending, so leaving the tab cannot lose an edit. */
+	private flushSave() {
+		if (!this.saveTimer) return;
+		window.clearTimeout(this.saveTimer);
+		this.saveTimer = 0;
+		void this.plugin.saveSettings();
 	}
 
 	private renderModels(container: HTMLElement) {
@@ -91,7 +117,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 						profile.model = val;
 						const found = this.plugin.settings.models.find(m => m.id === this.plugin.settings.provider);
 						if (found) found.model = val;
-						await this.plugin.saveSettings();
+						this.saveSoon();
 					});
 			});
 
@@ -135,7 +161,8 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 					.setValue(currentKeys.join(", "))
 					.onChange(async value => {
 						const parsed = parseApiKeys(value);
-						await this.setPoolKeys(parsed);
+						this.plugin.settings.apiKeys[this.plugin.settings.provider] = parsed;
+						this.saveSoon();
 						updateCountHint(parsed.length);
 						if (batchTextarea) batchTextarea.value = parsed.join("\n");
 						updateBatchCount(parsed.length);
@@ -208,13 +235,12 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		});
 		batchTextarea.value = currentKeys.join("\n");
 		batchTextarea.addEventListener("input", () => {
-			void (async () => {
-				const parsed = parseApiKeys(batchTextarea.value);
-				await this.setPoolKeys(parsed);
-				keyInput.value = parsed.join(", ");
-				updateCountHint(parsed.length);
-				updateBatchCount(parsed.length);
-			})();
+			const parsed = parseApiKeys(batchTextarea.value);
+			this.plugin.settings.apiKeys[this.plugin.settings.provider] = parsed;
+			this.saveSoon();
+			keyInput.value = parsed.join(", ");
+			updateCountHint(parsed.length);
+			updateBatchCount(parsed.length);
 		});
 
 		const batchActions = batchContainer.createDiv({ cls: "jev-key-batch-actions" });
@@ -330,6 +356,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 	}
 
 	display(): void {
+		this.flushSave();
 		const scrollSnapshots = this.getScrollSnapshots();
 		const { containerEl } = this;
 		containerEl.empty();
@@ -377,10 +404,10 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 			slider
 				.setLimits(0.1, 0.95, 0.05)
 				.setValue(this.plugin.settings.confidenceThreshold)
-				.onChange(async (value) => {
+				.onChange((value) => {
 					this.plugin.settings.confidenceThreshold = value;
 					badgeEl.setText(`${Math.round(value * 100)}%`);
-					await this.plugin.saveSettings();
+					this.saveSoon();
 				})
 		);
 		thresholdSetting.controlEl.prepend(badgeEl);
@@ -440,24 +467,46 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 				new TagModal(this.app, this.plugin, undefined, () => this.display()).open();
 			};
 
-			const enableAllBtn = toolbarButtons.createEl("button", {
-				cls: "jev-tag-action-btn",
-				text: t(lang, "settings.tagLibrary.enableAll"),
+			// The two bulk toggles are rare next to "new tag", so they share one
+			// menu instead of taking two permanent buttons on the toolbar.
+			const bulk = toolbarButtons.createDiv({ cls: "jev-tag-bulk" });
+			const bulkToggle = bulk.createEl("button", {
+				cls: "jev-tag-action-btn jev-tag-bulk-toggle",
+				attr: {
+					type: "button",
+					"aria-haspopup": "true",
+					"aria-expanded": "false",
+					"aria-label": t(lang, "settings.tagLibrary.bulkLabel"),
+					title: t(lang, "settings.tagLibrary.bulkLabel"),
+				},
 			});
-			enableAllBtn.onclick = async () => {
-				tags.forEach((tag) => (tag.enabled = true));
+			setIcon(bulkToggle, "more-horizontal");
+			const bulkMenu = bulk.createDiv({ cls: "jev-tag-bulk-menu is-hidden" });
+			const applyBulk = async (enabled: boolean) => {
+				tags.forEach((tag) => (tag.enabled = enabled));
 				await this.plugin.saveSettings();
 				this.display();
 			};
-
-			const disableAllBtn = toolbarButtons.createEl("button", {
-				cls: "jev-tag-action-btn",
-				text: t(lang, "settings.tagLibrary.disableAll"),
-			});
-			disableAllBtn.onclick = async () => {
-				tags.forEach((tag) => (tag.enabled = false));
-				await this.plugin.saveSettings();
-				this.display();
+			for (const [key, enabled] of [["settings.tagLibrary.enableAll", true], ["settings.tagLibrary.disableAll", false]] as const) {
+				const item = bulkMenu.createEl("button", { cls: "jev-tag-bulk-item", text: t(lang, key), attr: { type: "button" } });
+				item.onclick = () => void applyBulk(enabled);
+			}
+			const closeBulk = () => {
+				bulkMenu.addClass("is-hidden");
+				bulkToggle.setAttribute("aria-expanded", "false");
+			};
+			bulkToggle.onclick = (event) => {
+				event.stopPropagation();
+				const opening = bulkMenu.hasClass("is-hidden");
+				document.querySelectorAll(".jev-tag-bulk-menu:not(.is-hidden)").forEach(menu => {
+					menu.addClass("is-hidden");
+					menu.parentElement?.querySelector(".jev-tag-bulk-toggle")?.setAttribute("aria-expanded", "false");
+				});
+				if (opening) {
+					bulkMenu.removeClass("is-hidden");
+					bulkToggle.setAttribute("aria-expanded", "true");
+					window.setTimeout(() => document.addEventListener("click", closeBulk, { once: true }), 0);
+				}
 			};
 
 			// Card Grid
@@ -478,41 +527,42 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 					nameEl.title = tag.instructions;
 				}
 
-				// Right: Toggle, Edit & Delete
-				const toggleContainer = tagCard.createDiv({ cls: "jev-tag-card-toggle" });
-				new Setting(toggleContainer)
-					.addToggle((toggle) => {
-						toggle.toggleEl.setAttribute("aria-label", `#${tag.name}`);
-						toggle.setValue(tag.enabled).onChange(async (val) => {
-							tags[index].enabled = val;
-							tagCard.toggleClass("is-enabled", val);
-							tagCard.toggleClass("is-disabled", !val);
-							await this.plugin.saveSettings();
+				// Right: Toggle and Delete. A plain checkbox and two buttons, because
+				// a full Setting component per tag made a large library rebuild
+				// dozens of nested nodes just to show one switch. Editing is already
+				// reachable by clicking the tag name, so there is no pencil here.
+				const controls = tagCard.createDiv({ cls: "jev-tag-card-toggle" });
+				const toggle = controls.createEl("input", {
+					cls: "jev-tag-switch",
+					attr: { type: "checkbox", "aria-label": `#${tag.name}` },
+				});
+				toggle.checked = tag.enabled;
+				toggle.onchange = () => {
+					const enabled = toggle.checked;
+					tags[index].enabled = enabled;
+					tagCard.toggleClass("is-enabled", enabled);
+					tagCard.toggleClass("is-disabled", !enabled);
+					this.saveSoon();
 
-							const updatedEnabled = tags.filter((item) => item.enabled).length;
-							statsEl.setText(
-								t(lang, "settings.tagLibrary.stats", { total: totalTags, enabled: updatedEnabled })
-							);
-						});
-					})
-					.addExtraButton((btn) => {
-						btn.setIcon("pencil")
-							.setTooltip(t(lang, "settings.tagLibrary.editTooltip"))
-							.onClick(() => {
-								new TagModal(this.app, this.plugin, tag, () => {
-									this.display();
-								}).open();
-							});
-					})
-					.addExtraButton((btn) => {
-						btn.setIcon("trash-2")
-							.setTooltip(t(lang, "settings.tagLibrary.deleteTooltip"))
-							.onClick(() => {
-								new DeleteTagConfirmModal(this.app, this.plugin, tag, () => {
-									this.display();
-								}).open();
-							});
-					});
+					const updatedEnabled = tags.filter((item) => item.enabled).length;
+					statsEl.setText(
+						t(lang, "settings.tagLibrary.stats", { total: totalTags, enabled: updatedEnabled })
+					);
+				};
+				const remove = controls.createEl("button", {
+					cls: "jev-tag-delete clickable-icon",
+					attr: {
+						type: "button",
+						"aria-label": t(lang, "settings.tagLibrary.deleteTooltip"),
+						title: t(lang, "settings.tagLibrary.deleteTooltip"),
+					},
+				});
+				setIcon(remove, "trash-2");
+				remove.onclick = () => {
+					new DeleteTagConfirmModal(this.app, this.plugin, tag, () => {
+						this.display();
+					}).open();
+				};
 			});
 		} else {
 			// Empty state guidance card

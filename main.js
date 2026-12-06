@@ -303,12 +303,15 @@ var DETECTION_STATE = { title: "Connection test", content_start: "This note desc
 var ModelClient = class {
   /** An empty pool sends unauthenticated requests, which keyless local services accept. */
   constructor(profile, pool = new KeyPool()) {
+    /**
+     * The serialised `questions` block for one tag set. Every note in a batch
+     * asks the same questions, so a long run would otherwise rebuild and
+     * re-stringify identical JSON once per note; here it is built once and
+     * spliced into each request body.
+     */
+    this.questionsCache = null;
     this.profile = { ...profile };
     this.pool = pool;
-  }
-  modelField() {
-    const model = this.profile.model.trim();
-    return model ? { model } : {};
   }
   // requestUrl cannot abort its transport. Cancellation/timeout discard late responses.
   sendOnce(body, key, signal) {
@@ -332,7 +335,7 @@ var ModelClient = class {
           method: "POST",
           throw: false,
           headers: { "Content-Type": "application/json", ...key ? { Authorization: `Bearer ${key}` } : {} },
-          body: JSON.stringify(body)
+          body
         });
       }).then((response) => {
         if (settled) return;
@@ -383,20 +386,37 @@ var ModelClient = class {
     if (!enabled.length) return [];
     const isNoul = isNoulProvider(this.profile);
     const formattedState = isNoul ? formatStateAsString(state) : state;
-    const questions = Object.fromEntries(enabled.map((tag) => [
-      `q_${tag.name}`,
-      isNoul ? {
-        type: "noul",
-        instructions: tag.instructions,
-        criteria: { true: tag.matchCriteria, false: tag.otherCriteria }
-      } : {
-        type: "choice",
-        instructions: tag.instructions,
-        criteria: { match: tag.matchCriteria, other: tag.otherCriteria }
-      }
-    ]));
-    const data = await this.post({ ...this.modelField(), state: formattedState, questions }, signal);
+    const body = this.body(formattedState, this.questions(enabled, isNoul));
+    const data = await this.post(body, signal);
     return parseResults(data, enabled);
+  }
+  /** The questions for one tag set, serialised only when the set actually changes. */
+  questions(enabled, isNoul) {
+    const key = `${isNoul ? "noul" : "choice"}|${enabled.map((tag) => `${tag.name}\0${tag.instructions}\0${tag.matchCriteria}\0${tag.otherCriteria}`).join("")}`;
+    if (this.questionsCache?.key !== key) {
+      const built = Object.fromEntries(enabled.map((tag) => [
+        `q_${tag.name}`,
+        isNoul ? {
+          type: "noul",
+          instructions: tag.instructions,
+          criteria: { true: tag.matchCriteria, false: tag.otherCriteria }
+        } : {
+          type: "choice",
+          instructions: tag.instructions,
+          criteria: { match: tag.matchCriteria, other: tag.otherCriteria }
+        }
+      ]));
+      this.questionsCache = { key, json: JSON.stringify(built) };
+    }
+    return this.questionsCache.json;
+  }
+  /** The `model` field as JSON, empty when the profile leaves it to the provider. */
+  body(state, questions) {
+    const fields = [];
+    const model = this.profile.model.trim();
+    if (model) fields.push(`"model":${JSON.stringify(model)}`);
+    fields.push(`"state":${JSON.stringify(state)}`, `"questions":${questions}`);
+    return `{${fields.join(",")}}`;
   }
   /**
    * Probes the service with a built-in question and reports the decision model
@@ -405,16 +425,16 @@ var ModelClient = class {
   async detect(signal) {
     const isNoul = isNoulProvider(this.profile);
     const state = isNoul ? "This note describes a software connection test." : DETECTION_STATE;
-    const questions = isNoul ? {
+    const questions = isNoul ? JSON.stringify({
       q_detect: {
         type: "noul",
         instructions: "Is this note about software testing?",
         criteria: { true: "Software testing", false: "Other topics" }
       }
-    } : {
+    }) : JSON.stringify({
       q_detect: DETECTION_QUESTION
-    };
-    const data = await this.post({ ...this.modelField(), state, questions }, signal);
+    });
+    const data = await this.post(this.body(state, questions), signal);
     const answer = data.answers?.q_detect;
     if (!answer) throw new ModelError("response");
     let probability = 0;
@@ -445,6 +465,75 @@ function withEmptyFrontmatter(content) {
   return `---${eol}---${eol}${content}`;
 }
 
+// src/tags.ts
+function normalizeTagName(name) {
+  return String(name ?? "").replace(/^#/, "").trim();
+}
+function tagKey(name) {
+  return normalizeTagName(name).toLowerCase();
+}
+function parseFrontmatterTags(block) {
+  if (!block) return [];
+  const names = [];
+  let inTags = false;
+  for (const line of block.split(/\r?\n/).slice(1, -1)) {
+    const item = /^\s*-\s+(.*)$/.exec(line);
+    if (item) {
+      if (inTags) names.push(item[1]);
+      continue;
+    }
+    const pair = /^([\w-]+):\s*(.*)$/.exec(line);
+    if (!pair) continue;
+    inTags = pair[1] === "tags";
+    if (!inTags || !pair[2].trim()) continue;
+    names.push(...pair[2].trim().replace(/^\[/, "").replace(/\]$/, "").split(/[",]/));
+  }
+  return tagList(names);
+}
+function tagList(raw) {
+  if (!raw) return [];
+  const candidates = Array.isArray(raw) ? raw.map((value) => String(value)) : typeof raw === "string" ? raw.split(/[\s,，]+/) : [];
+  const seen = /* @__PURE__ */ new Set();
+  const names = [];
+  for (const candidate of candidates) {
+    const name = normalizeTagName(candidate);
+    const key = tagKey(name);
+    if (!name || seen.has(key)) continue;
+    seen.add(key);
+    names.push(name);
+  }
+  return names;
+}
+function inlineTags(body) {
+  const names = [];
+  for (const match of String(body ?? "").matchAll(/(?:^|\s)#([^\s#]+)/g)) {
+    names.push(match[1].replace(/[.,!?;:'"\)\]}>]+$/, ""));
+  }
+  return tagList(names);
+}
+function stripInlineTag(body, tag) {
+  const cleanTag = normalizeTagName(tag);
+  if (!cleanTag) return body;
+  const escaped = cleanTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`(^|\\s)#${escaped}(?=[\\s,\uFF0C.\u3002!\uFF01?\uFF1F:\uFF1A;\uFF1B"'\`\\]\\)\\>\\<]|$)(?!\\/)`, "gi");
+  return body.replace(pattern, (_match, prefix) => {
+    const lead = String(prefix || "");
+    return lead.includes("\n") ? lead : "";
+  });
+}
+function planTagChanges(existing, eligible, managedKeys, overwrite) {
+  const wanted = /* @__PURE__ */ new Map();
+  for (const candidate of eligible) {
+    const name = normalizeTagName(candidate);
+    if (name) wanted.set(tagKey(name), name);
+  }
+  const present = new Set(existing.map(tagKey));
+  const add = [];
+  for (const [key, name] of wanted) if (!present.has(key)) add.push(name);
+  const remove = overwrite ? existing.filter((name) => managedKeys.has(tagKey(name)) && !wanted.has(tagKey(name))) : [];
+  return { add, remove };
+}
+
 // src/settings.ts
 var import_obsidian5 = require("obsidian");
 
@@ -466,12 +555,9 @@ var translations = {
     "notice.autoApplySuccess": "\u5DF2\u6210\u529F\u81EA\u52A8\u8FFD\u52A0 {count} \u4E2A\u9AD8\u7F6E\u4FE1\u6807\u7B7E\uFF01",
     "notice.tagsAlreadyExist": "\u76F8\u5173\u6807\u7B7E\u5747\u5DF2\u5B58\u5728\u4E8E\u7B14\u8BB0\u4E2D\u3002",
     "notice.autoApplyFailed": "\u81EA\u52A8\u6253\u6807\u5931\u8D25: {error}",
-    "notice.tagAdded": "\u5DF2\u6DFB\u52A0\u6807\u7B7E #{tag}",
     "notice.applyAllSuccess": "\u5DF2\u6210\u529F\u6DFB\u52A0 {count} \u4E2A\u6807\u7B7E\u5230 Frontmatter\uFF01",
     "notice.noVaultTags": "\u672A\u5728\u77E5\u8BC6\u5E93\u4E2D\u68C0\u6D4B\u5230\u5DF2\u6709\u6807\u7B7E\u3002",
     "notice.vaultTagsSynced": "\u{1F3F7}\uFE0F \u6807\u7B7E\u5E93\u68C0\u6D4B\u5B8C\u6210\uFF01\u5171\u626B\u63CF\u5230 {total} \u4E2A\u5DF2\u6709\u6807\u7B7E\uFF0C\u81EA\u52A8\u65B0\u53D1\u73B0\u5E76\u540C\u6B65 {added} \u4E2A\u65B0\u6807\u7B7E\u81F3\u89C4\u5219\u5E93\uFF01",
-    "notice.batchComplete": "\u6279\u91CF\u6253\u6807\u5B8C\u6210\uFF01\u626B\u63CF {scanned} \u7BC7\u7B14\u8BB0\uFF0C\u4E3A {modified} \u7BC7\u7B14\u8BB0\u8FFD\u52A0\u4E86 {added} \u4E2A\u65B0\u6807\u7B7E\u3002",
-    "notice.predictFailed": "Decision Tagger \u9884\u6D4B\u51FA\u9519: {error}",
     "command.suggestTags": "\u4E3A\u5F53\u524D\u6D3B\u52A8\u7B14\u8BB0\u63A8\u8350\u6807\u7B7E (Suggest Tags for Active Note)",
     "command.autoApply": "\u4E00\u952E\u81EA\u52A8\u5E94\u7528\u9AD8\u7F6E\u4FE1\u6807\u7B7E\u5230\u5F53\u524D\u7B14\u8BB0 (Auto-apply Tags to Active Note)",
     "command.batchTagAll": "\u6279\u91CF\u626B\u63CF\u7B14\u8BB0\u5E76\u6DFB\u52A0\u9AD8\u7F6E\u4FE1\u6807\u7B7E (Batch Tag Notes)",
@@ -494,13 +580,12 @@ var translations = {
     "settings.sync.button": "\u626B\u63CF\u6807\u7B7E\u5E93",
     "settings.section.tags": "\u6807\u7B7E\u89C4\u5219\u5E93",
     "settings.tagLibrary.desc": "\u5F53\u524D\u7BA1\u7406\u7684\u5206\u7C7B\u6807\u7B7E\u5217\u8868\u3002\u70B9\u51FB\u5F00\u5173\u53EF\u968F\u65F6\u542F\u7528\u6216\u5173\u95ED\u7279\u5B9A\u6807\u7B7E\u7684\u81EA\u52A8\u8BC4\u4F30\u3002",
-    "settings.tagLibrary.tagName": "#{name}",
     "settings.tagLibrary.stats": "\u5171 {total} \u4E2A\u6807\u7B7E\uFF0C\u5DF2\u542F\u7528 {enabled} \u4E2A",
     "settings.tagLibrary.addTag": "+ \u65B0\u5EFA\u6807\u7B7E",
     "settings.tagLibrary.enableAll": "\u5168\u90E8\u542F\u7528",
     "settings.tagLibrary.disableAll": "\u5168\u90E8\u7981\u7528",
+    "settings.tagLibrary.bulkLabel": "\u6279\u91CF\u64CD\u4F5C",
     "settings.tagLibrary.empty": "\u89C4\u5219\u5E93\u6682\u65E0\u6807\u7B7E\u3002\u70B9\u51FB\u300C\u626B\u63CF\u6807\u7B7E\u5E93\u300D\uFF0C\u5BFC\u5165\u77E5\u8BC6\u5E93\u5DF2\u6709\u6807\u7B7E\uFF0C\u6216\u70B9\u51FB\u300C\u65B0\u5EFA\u6807\u7B7E\u300D\u624B\u52A8\u521B\u5EFA\u3002",
-    "settings.tagLibrary.editTooltip": "\u7F16\u8F91\u6B64\u6807\u7B7E\u5224\u65AD\u89C4\u5219",
     "settings.tagLibrary.deleteTooltip": "\u4ECE\u89C4\u5219\u5E93\u53CA\u6240\u6709\u7B14\u8BB0\u4E2D\u5220\u9664\u6B64\u6807\u7B7E",
     "settings.tagLibrary.deleteConfirmTitle": "\u5220\u9664\u6807\u7B7E #{tag}",
     "settings.tagLibrary.deleteConfirmDesc": "\u786E\u5B9A\u8981\u5F7B\u5E95\u5220\u9664\u6807\u7B7E #{tag} \u5417\uFF1F\u6B64\u64CD\u4F5C\u5C06\u4ECE\u77E5\u8BC6\u5E93\u7684\u6240\u6709\u7B14\u8BB0\u4E2D\u79FB\u9664\u8BE5\u6807\u7B7E\uFF0C\u5E76\u4ECE\u89C4\u5219\u5E93\u4E2D\u5220\u9664\u3002",
@@ -534,7 +619,6 @@ var translations = {
     "tagModal.renameHint": "\u4FDD\u5B58\u540E\u5C06\u540C\u6B65\u628A {notes} \u7BC7\u7B14\u8BB0\u4E2D\u7684\u8BE5\u6807\u7B7E\u6539\u4E3A\u65B0\u540D\u79F0\u3002",
     "tagModal.renameSuccess": "\u5DF2\u628A #{from} \u6539\u540D\u4E3A #{to}\uFF0C\u5E76\u540C\u6B65\u66F4\u65B0\u4E86 {notes} \u7BC7\u7B14\u8BB0\u3002",
     "tagModal.errorMissingName": "\u89C4\u5219\u5E93\u4E2D\u627E\u4E0D\u5230\u6807\u7B7E #{tag}\uFF01",
-    "tagSuggest.title": "{name}",
     "tagSuggest.loadingSubtitle": "\u6B63\u5728\u901A\u8FC7\u5F53\u524D\u6A21\u578B\u8BC4\u4F30\u5DF2\u542F\u7528\u7684\u6807\u7B7E\u3002",
     "tagSuggest.loading": "AI \u51B3\u7B56\u5206\u6790\u4E2D...",
     "tagSuggest.analysisFailed": "\u5206\u6790\u5931\u8D25\uFF1A{error}",
@@ -545,17 +629,17 @@ var translations = {
     "tagSuggest.applyAllButton": "\u5E94\u7528\u63A8\u8350\u6807\u7B7E\uFF08{count}\uFF09",
     "tagSuggest.close": "\u5173\u95ED",
     "batch.title": "\u6279\u91CF\u5206\u7C7B",
-    "batch.subtitle": "\u8FBE\u5230 {threshold}% \u9608\u503C\u4E14\u88AB\u6A21\u578B\u5224\u5B9A\u5339\u914D\u7684\u6807\u7B7E\uFF0C\u5C06\u81EA\u52A8\u8FFD\u52A0\u5230\u7B14\u8BB0\u3002",
-    "batch.scopeLabel": "\u626B\u63CF\u8303\u56F4",
     "batch.scopeDesc": "\u9010\u7EA7\u8FDB\u5165\u6587\u4EF6\u5939\uFF1B\u9009\u62E9\u540E\u4E5F\u4F1A\u626B\u63CF\u5176\u4E0B\u7EA7\u6587\u4EF6\u5939\u4E2D\u7684 Markdown \u7B14\u8BB0\u3002",
-    "batch.scopeAll": "\u6574\u4E2A\u77E5\u8BC6\u5E93",
     "batch.scopeToggle": "\u5207\u6362\u626B\u63CF\u8303\u56F4\uFF1A{name}",
-    "batch.scopeUp": "\u4E0A\u4E00\u7EA7",
     "batch.scopeEmpty": "\u6B64\u6587\u4EF6\u5939\u4E0B\u6CA1\u6709\u5B50\u6587\u4EF6\u5939\u3002",
     "batch.scopeNotes": "{count} \u7BC7",
-    "batch.statScanned": "\u5DF2\u5904\u7406\u7B14\u8BB0",
-    "batch.statModified": "\u66F4\u65B0\u7B14\u8BB0",
     "batch.statAdded": "\u65B0\u589E\u6807\u7B7E",
+    "batch.statRemoved": "\u79FB\u9664\u6807\u7B7E",
+    "batch.modeLabel": "\u672C\u8F6E\u5199\u5165\u65B9\u5F0F",
+    "batch.mode.append": "\u8FFD\u52A0\u6807\u7B7E",
+    "batch.mode.overwrite": "\u8986\u76D6\u6807\u7B7E",
+    "batch.mode.append.hint": "\u53EA\u8FFD\u52A0\u672C\u8F6E\u8FBE\u5230\u9608\u503C\u7684\u6807\u7B7E\uFF0C\u5DF2\u6709\u6807\u7B7E\u4E00\u5F8B\u4FDD\u7559\u3002",
+    "batch.mode.overwrite.hint": "\u672C\u8F6E\u672A\u8FBE\u5230\u9608\u503C\u7684\u89C4\u5219\u5E93\u6807\u7B7E\u4F1A\u88AB\u5220\u9664\uFF1B\u4ED3\u5E93\u91CC\u624B\u5199\u7684\u5176\u4ED6\u6807\u7B7E\u4E0D\u52A8\u3002",
     "batch.ready": "\u51C6\u5907\u5C31\u7EEA\uFF0C\u70B9\u51FB\u4E0B\u65B9\u6309\u94AE\u5F00\u59CB\u3002",
     "batch.logHeader": "\u6700\u8FD1\u7ED3\u679C \xB7 \u6700\u591A\u663E\u793A 100 \u6761",
     "batch.startHint": "\u5F00\u59CB\u540E\u5C06\u5728\u8FD9\u91CC\u663E\u793A\u65B0\u589E\u3001\u65E0\u65B0\u589E\u4E0E\u5931\u8D25\u8BB0\u5F55\u3002",
@@ -563,30 +647,22 @@ var translations = {
     "batch.close": "\u5173\u95ED",
     "batch.stopButton": "\u505C\u6B62\u5206\u7C7B",
     "batch.stopping": "\u6B63\u5728\u505C\u6B62\uFF0C\u7B49\u5F85\u5DF2\u5F00\u59CB\u7684\u5199\u5165\u7ED3\u675F\u2026",
-    "batch.finishedButton": "\u5B8C\u6210\u5173\u95ED",
     "batch.rescanButton": "\u91CD\u65B0\u626B\u63CF",
     "batch.logStart": "\u5F00\u59CB\u6279\u91CF\u5206\u6790\uFF0C\u8303\u56F4\uFF1A{scope}\uFF0C\u5171 {total} \u7BC7 Markdown \u7B14\u8BB0",
     "batch.logStartParallel": "\u5F00\u59CB\u6279\u91CF\u5206\u6790\uFF0C\u8303\u56F4\uFF1A{scope}\uFF0C\u5171 {total} \u7BC7\u7B14\u8BB0\uFF08{concurrency} \u7EBF\u7A0B\u5E76\u884C\u52A0\u901F\uFF09",
     "batch.concurrency": "{count} \u5E76\u53D1",
     "batch.activeParallel": "\u5E76\u884C\u5206\u6790\u4E2D\uFF08{count} \u7BC7\uFF09\uFF1A{names}",
-    "batch.logCancelled": "\u7528\u6237\u4E3B\u52A8\u4E2D\u6B62\u4E86\u6279\u91CF\u6253\u6807\u3002",
-    "batch.logCurrentFile": "\u6B63\u5728\u5206\u6790 ({index}/{total}): {path}",
     "batch.logAddedTags": "\u5DF2\u6DFB\u52A0 \xB7 {name} \u2192 {tags}",
+    "batch.logRemovedTags": "\u5DF2\u79FB\u9664 \xB7 {name} \u2212 {tags}",
     "batch.logError": "\u5931\u8D25 \xB7 {name}\uFF1A{error}",
     "batch.allDone": "\u5206\u7C7B\u5B8C\u6210",
     "model.heading": "\u6A21\u578B\u63D0\u4F9B\u5546",
     "model.desc": "\u652F\u6301\u9009\u62E9 TypeSafe \u4E0E OpenRouter \u6A21\u578B\u63D0\u4F9B\u5546\uFF0CBase URL \u5DF2\u5185\u7F6E\uFF0C\u53EF\u81EA\u5B9A\u4E49\u6A21\u578B ID \u4E0E API Key\u3002",
     "model.provider": "\u6A21\u578B\u63D0\u4F9B\u5546",
     "model.providerDesc": "\u9009\u62E9\u8981\u4F7F\u7528\u7684\u51B3\u7B56\u6A21\u578B\u670D\u52A1\u5546\uFF08TypeSafe \u6216 OpenRouter\uFF09\u3002",
-    "model.active": "\u5F53\u524D\u6A21\u578B",
-    "model.add": "\u6DFB\u52A0\u6A21\u578B",
     "model.name": "\u914D\u7F6E\u540D\u79F0",
-    "model.endpoint": "Base URL",
-    "model.baseurlFixedDesc": "\u670D\u52A1\u63A5\u53E3 Base URL\uFF08\u5DF2\u5185\u7F6E\u56FA\u5B9A\uFF0C\u65E0\u9700\u624B\u52A8\u914D\u7F6E\uFF09\u3002",
     "model.id": "\u6A21\u578B ID",
-    "model.modelFixedDesc": "\u5F53\u524D\u63D0\u4F9B\u5546\u6307\u5B9A\u7684\u51B3\u7B56\u6A21\u578B\uFF08\u53EF\u81EA\u5B9A\u4E49\uFF09\u3002",
     "model.idDesc": "\u8F93\u5165\u8981\u4F7F\u7528\u7684\u51B3\u7B56\u6A21\u578B ID\uFF0C\u7559\u7A7A\u65F6\u4F7F\u7528\u63D0\u4F9B\u5546\u9ED8\u8BA4\u6A21\u578B\u3002",
-    "model.idPlaceholder": "\u7559\u7A7A\u5219\u4F7F\u7528\u9ED8\u8BA4\u6A21\u578B",
     "model.key": "API Key",
     "model.keyDesc": "\u8F93\u5165\u5BF9\u5E94\u63D0\u4F9B\u5546\u7684 API Key\uFF0C\u591A\u8D26\u53F7\u652F\u6301\u4EE5\u9017\u53F7\u6216\u6362\u884C\u5206\u9694\uFF0C\u540E\u7AEF\u9047\u9519\u5C06\u81EA\u52A8\u8F6E\u8BE2\u4E0B\u4E00\u4E2A\u53EF\u7528 Key\u3002",
     "model.keyCount": "\u5DF2\u914D\u7F6E {count} \u4E2A Key\uFF0C\u9047\u9519\u81EA\u52A8\u8F6E\u8BE2",
@@ -602,26 +678,7 @@ var translations = {
     "model.keyCopiedNotice": "\u5DF2\u590D\u5236 {count} \u4E2A Key \u5230\u526A\u8D34\u677F\uFF08\u6BCF\u884C\u4E00\u4E2A\uFF09\u3002",
     "model.keyEmptyNotice": "\u5F53\u524D\u672A\u914D\u7F6E\u4EFB\u4F55 Key\u3002",
     "model.keyClipboardError": "\u8BFB\u53D6\u526A\u8D34\u677F\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u7CFB\u7EDF\u6743\u9650\u6216\u76F4\u63A5\u5728\u6846\u5185\u7C98\u8D34\u3002",
-    "key.pool.heading": "\u8D26\u53F7\u6C60",
-    "key.pool.desc": "\u6BCF\u4E2A\u8D26\u53F7\u4E00\u4E2A Key\u3002\u8BF7\u6C42\u6309\u987A\u5E8F\u8F6E\u8BE2\uFF1B\u9047\u5230\u975E 200 \u4F1A\u8DF3\u8FC7\u8BE5 Key \u6362\u4E0B\u4E00\u4E2A\u8D26\u53F7\uFF0C401/402/403 \u7684\u8D26\u53F7\u81EA\u52A8\u9000\u51FA\u8F6E\u8BE2\u3002",
-    "key.pool.empty": "\u5C1A\u672A\u6DFB\u52A0\u4EFB\u4F55 Key\u3002",
-    "key.pool.addDesc": "\u6DFB\u52A0\u4E00\u4E2A\u8D26\u53F7\u7684 Key\uFF08\u591A\u8D26\u53F7\u8BF7\u9010\u4E2A\u6DFB\u52A0\uFF09\u3002",
-    "key.pool.add": "\u6DFB\u52A0 Key",
-    "key.pool.duplicate": "\u8BE5 Key \u5DF2\u5728\u8D26\u53F7\u6C60\u4E2D\u3002",
-    "key.pool.remove": "\u4ECE\u8D26\u53F7\u6C60\u79FB\u9664\u6B64 Key",
     "key.pool.reveal": "\u663E\u793A / \u9690\u85CF\u5B8C\u6574 Key",
-    "key.pool.check": "\u68C0\u6D4B\u5168\u90E8\u8D26\u53F7",
-    "key.pool.checkDesc": "\u9010\u4E2A\u8D26\u53F7\u53D1\u9001\u5185\u7F6E\u6D4B\u8BD5\u8BF7\u6C42\uFF0C\u8BB0\u5F55\u53EF\u7528\u72B6\u6001\u4E0E\u5EF6\u8FDF\u3002",
-    "key.pool.checking": "\u6B63\u5728\u68C0\u6D4B {count} \u4E2A\u8D26\u53F7\u2026",
-    "key.pool.summary": "\u53EF\u7528 {usable}/{total} \xB7 {percent}% \xB7 \u5E73\u5747\u5EF6\u8FDF {latency}ms",
-    "key.status.healthy": "\u{1F7E2} \u5065\u5EB7\u53EF\u7528 (200)",
-    "key.status.limited": "\u{1F7E1} \u9891\u7387\u9650\u6D41 (429) \xB7 \u4FDD\u62A4\u4FDD\u7559",
-    "key.status.invalid": "\u{1F534} \u51ED\u636E\u65E0\u6548 (401)",
-    "key.status.banned": "\u26D4 \u63A8\u7406\u5C01\u7981 (403)",
-    "key.status.exhausted": "\u{1F7E3} \u989D\u5EA6\u8017\u5C3D (402)",
-    "key.status.unknown": "\u26AA \u5F85\u68C0\u6D4B",
-    "model.remove": "\u5220\u9664\u914D\u7F6E",
-    "model.confirmRemove": "\u786E\u8BA4\u5220\u9664\u6B64\u914D\u7F6E",
     "error.config": "\u8BF7\u68C0\u67E5 Base URL \u4E0E API Key\uFF1B\u5730\u5740\u9700\u8981\u662F\u53EF\u8BBF\u95EE\u7684 http(s) \u670D\u52A1\u3002",
     "error.network": "\u8FDE\u63A5\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u5730\u5740\u3001\u7F51\u7EDC\u6216\u4EE3\u7406\u3002",
     "error.timeout": "\u8BF7\u6C42\u8D85\u8FC7 60 \u79D2\uFF0C\u8BF7\u68C0\u67E5\u670D\u52A1\u540E\u91CD\u8BD5\u3002",
@@ -641,7 +698,7 @@ var translations = {
     "batch.busy": "\u5DF2\u6709\u6279\u91CF\u4EFB\u52A1\u5728\u8FD0\u884C\uFF0C\u8BF7\u5148\u505C\u6B62\u8BE5\u4EFB\u52A1\u3002",
     "batch.cancelled": "\u5DF2\u505C\u6B62 \xB7 \u5DF2\u5199\u5165\u7684\u6807\u7B7E\u4FDD\u7559",
     "batch.withErrors": "\u5904\u7406\u7ED3\u675F \xB7 {failed} \u7BC7\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u8BB0\u5F55",
-    "batch.summary": "\u5DF2\u5904\u7406 {processed}/{total} \u7BC7 \xB7 \u66F4\u65B0 {modified} \u7BC7 \xB7 \u65B0\u589E {added} \u4E2A\u6807\u7B7E",
+    "batch.summary": "\u5DF2\u5904\u7406 {processed}/{total} \u7BC7 \xB7 \u66F4\u65B0 {modified} \u7BC7 \xB7 \u65B0\u589E {added} \u4E2A\u6807\u7B7E \xB7 \u79FB\u9664 {removed} \u4E2A\u6807\u7B7E",
     "result.summary": "{count} \u4E2A\u63A8\u8350 \xB7 \u5DF2\u8BC4\u4F30 {total} \u4E2A\u6807\u7B7E",
     "result.low": "\u5176\u4ED6\u5224\u65AD\uFF08{count}\uFF09",
     "result.lowHint": "\u672A\u6EE1\u8DB3\u81EA\u52A8\u5E94\u7528\u6761\u4EF6\uFF1B\u4F60\u4ECD\u53EF\u624B\u52A8\u6DFB\u52A0\u3002",
@@ -659,12 +716,9 @@ var translations = {
     "notice.autoApplySuccess": "Successfully appended {count} high-confidence tags!",
     "notice.tagsAlreadyExist": "All relevant tags already exist in this note.",
     "notice.autoApplyFailed": "Auto-tagging failed: {error}",
-    "notice.tagAdded": "Added tag #{tag}",
     "notice.applyAllSuccess": "Successfully added {count} tags to the frontmatter!",
     "notice.noVaultTags": "No existing tags were detected in this vault.",
     "notice.vaultTagsSynced": "\u{1F3F7}\uFE0F Tag library sync complete! Scanned {total} existing tags and discovered {added} new tags added to the rule library!",
-    "notice.batchComplete": "Batch tagging complete! Scanned {scanned} notes and appended {added} new tags across {modified} notes.",
-    "notice.predictFailed": "Decision Tagger prediction failed: {error}",
     "command.suggestTags": "Suggest tags for the active note",
     "command.autoApply": "Auto-apply tags to the active note",
     "command.batchTagAll": "Batch scan notes and add high-confidence tags",
@@ -687,13 +741,12 @@ var translations = {
     "settings.sync.button": "Scan Vault Tags",
     "settings.section.tags": "Tag library",
     "settings.tagLibrary.desc": "Target tags for evaluation. Toggle individual tags on or off as needed.",
-    "settings.tagLibrary.tagName": "#{name}",
     "settings.tagLibrary.stats": "{total} tags total, {enabled} enabled",
     "settings.tagLibrary.addTag": "+ New Tag",
     "settings.tagLibrary.enableAll": "Enable All",
     "settings.tagLibrary.disableAll": "Disable All",
+    "settings.tagLibrary.bulkLabel": "Bulk actions",
     "settings.tagLibrary.empty": "No tags yet. Use \u201CSync vault tags\u201D to import tags already used in your vault, or click \u201CNew Tag\u201D to create one manually.",
-    "settings.tagLibrary.editTooltip": "Edit classification criteria for this tag",
     "settings.tagLibrary.deleteTooltip": "Delete this tag from the rule library and all notes",
     "settings.tagLibrary.deleteConfirmTitle": "Delete Tag #{tag}",
     "settings.tagLibrary.deleteConfirmDesc": "Are you sure you want to delete tag #{tag}? This will remove the tag from all notes across your vault and delete it from the rule library.",
@@ -727,7 +780,6 @@ var translations = {
     "tagModal.renameHint": "Saving also applies the new name to the tag in {notes} notes.",
     "tagModal.renameSuccess": "Renamed #{from} to #{to} and updated {notes} notes.",
     "tagModal.errorMissingName": "Tag #{tag} is not in the library!",
-    "tagSuggest.title": "{name}",
     "tagSuggest.loadingSubtitle": "Evaluating enabled tags with the selected model.",
     "tagSuggest.loading": "Running AI decision analysis...",
     "tagSuggest.analysisFailed": "Analysis failed: {error}",
@@ -738,17 +790,17 @@ var translations = {
     "tagSuggest.applyAllButton": "Apply recommended tags ({count})",
     "tagSuggest.close": "Close",
     "batch.title": "Batch classification",
-    "batch.subtitle": "Tags with a matching decision and score \u2265 {threshold}% will be appended to notes.",
-    "batch.scopeLabel": "Scan scope",
     "batch.scopeDesc": "Step into folders one level at a time. Selecting a folder also includes Markdown notes in its subfolders.",
-    "batch.scopeAll": "Entire vault",
     "batch.scopeToggle": "Toggle scan scope: {name}",
-    "batch.scopeUp": "Up one level",
     "batch.scopeEmpty": "No subfolders here.",
     "batch.scopeNotes": "{count} notes",
-    "batch.statScanned": "Processed notes",
-    "batch.statModified": "Updated notes",
     "batch.statAdded": "Tags added",
+    "batch.statRemoved": "Tags removed",
+    "batch.modeLabel": "How this round writes",
+    "batch.mode.append": "Append tags",
+    "batch.mode.overwrite": "Overwrite tags",
+    "batch.mode.append.hint": "Only appends the tags that clear the threshold this round; existing tags are all kept.",
+    "batch.mode.overwrite.hint": "Library tags that miss the threshold this round are removed; tags you wrote by hand are left alone.",
     "batch.ready": "Ready. Click the button below to start.",
     "batch.logHeader": "Recent results \xB7 Up to 100 entries",
     "batch.startHint": "New tags, unchanged notes and failures will appear here.",
@@ -756,30 +808,22 @@ var translations = {
     "batch.close": "Close",
     "batch.stopButton": "Stop classification",
     "batch.stopping": "Stopping; waiting for any write already in progress\u2026",
-    "batch.finishedButton": "Done",
     "batch.rescanButton": "Rescan",
     "batch.logStart": "Starting batch analysis in {scope} over {total} Markdown notes",
     "batch.logStartParallel": "Starting batch analysis in {scope} over {total} notes ({concurrency} parallel workers)",
     "batch.concurrency": "{count} parallel",
     "batch.activeParallel": "Analyzing in parallel ({count}): {names}",
-    "batch.logCancelled": "Batch tagging was cancelled by the user.",
-    "batch.logCurrentFile": "Analyzing ({index}/{total}): {path}",
     "batch.logAddedTags": "Added \xB7 {name} \u2192 {tags}",
+    "batch.logRemovedTags": "Removed \xB7 {name} \u2212 {tags}",
     "batch.logError": "Failed \xB7 {name}: {error}",
     "batch.allDone": "Classification complete",
     "model.heading": "Model Provider",
     "model.desc": "Choose between TypeSafe and OpenRouter. Base URL is preconfigured. Customize model ID and API Key.",
     "model.provider": "Model Provider",
     "model.providerDesc": "Select the decision model provider to use (TypeSafe or OpenRouter).",
-    "model.active": "Active model",
-    "model.add": "Add model",
     "model.name": "Profile name",
-    "model.endpoint": "Base URL",
-    "model.baseurlFixedDesc": "Service Base URL (fixed and preconfigured).",
     "model.id": "Model ID",
-    "model.modelFixedDesc": "Decision model specified for this provider (customizable).",
     "model.idDesc": "Decision model ID to use. Leave empty for provider default.",
-    "model.idPlaceholder": "Leave empty for default",
     "model.key": "API Key",
     "model.keyDesc": "Enter API Key for the selected provider. Multiple keys can be separated by commas or lines; requests rotate to the next key on error.",
     "model.keyCount": "{count} keys configured (auto-failover rotation)",
@@ -795,26 +839,7 @@ var translations = {
     "model.keyCopiedNotice": "Copied {count} key(s) to clipboard (one per line).",
     "model.keyEmptyNotice": "No keys configured yet.",
     "model.keyClipboardError": "Failed to access clipboard. Please check permissions or paste directly.",
-    "key.pool.heading": "Account Pool",
-    "key.pool.desc": "One key per account. Requests rotate in order; a non-200 skips that key and moves to the next account, and 401/402/403 accounts drop out of rotation.",
-    "key.pool.empty": "No keys yet.",
-    "key.pool.addDesc": "Add the key of one account (repeat for every account).",
-    "key.pool.add": "Add Key",
-    "key.pool.duplicate": "That key is already in the pool.",
-    "key.pool.remove": "Remove this key from the pool",
     "key.pool.reveal": "Show / hide the full key",
-    "key.pool.check": "Check All Accounts",
-    "key.pool.checkDesc": "Sends the built-in test request to each account and records availability and latency.",
-    "key.pool.checking": "Checking {count} accounts\u2026",
-    "key.pool.summary": "Usable {usable}/{total} \xB7 {percent}% \xB7 avg latency {latency}ms",
-    "key.status.healthy": "\u{1F7E2} Healthy (200)",
-    "key.status.limited": "\u{1F7E1} Rate limited (429) \xB7 reserved",
-    "key.status.invalid": "\u{1F534} Invalid credentials (401)",
-    "key.status.banned": "\u26D4 Inference banned (403)",
-    "key.status.exhausted": "\u{1F7E3} Quota exhausted (402)",
-    "key.status.unknown": "\u26AA Unchecked",
-    "model.remove": "Delete profile",
-    "model.confirmRemove": "Confirm deletion",
     "error.config": "Check the base URL and API key; the address must be a reachable http(s) service.",
     "error.network": "Connection failed. Check the service URL, network or proxy.",
     "error.timeout": "Request exceeded 60 seconds. Check the service and retry.",
@@ -834,7 +859,7 @@ var translations = {
     "batch.busy": "Another batch is running. Stop it before starting a new batch.",
     "batch.cancelled": "Stopped \xB7 Applied tags are retained",
     "batch.withErrors": "Finished \xB7 {failed} notes failed; check the results",
-    "batch.summary": "Processed {processed}/{total} \xB7 Updated {modified} \xB7 Added {added} tags",
+    "batch.summary": "Processed {processed}/{total} \xB7 Updated {modified} \xB7 Added {added} \xB7 Removed {removed} tags",
     "result.summary": "{count} recommended \xB7 {total} tags evaluated",
     "result.low": "Other decisions ({count})",
     "result.lowHint": "Not eligible for automatic application. You can still add these manually.",
@@ -890,9 +915,11 @@ var ScopePicker = class {
     this.open = false;
     this.disabled = false;
     this.onDocClick = (e) => {
-      if (!this.el.contains(e.target)) {
-        this.close();
+      const path = e.composedPath ? e.composedPath() : [];
+      if (path.includes(this.el) || this.el.contains(e.target)) {
+        return;
       }
+      this.close();
     };
     this.onDocKeydown = (e) => {
       if (e.key === "Escape" && this.open) {
@@ -913,12 +940,17 @@ var ScopePicker = class {
     this.el.querySelectorAll("button").forEach((button) => {
       button.disabled = disabled;
     });
-    this.el.querySelector(".jev-scope-toggle")?.setAttribute("aria-disabled", String(disabled));
+    const toggle = this.el.querySelector(".jev-scope-toggle");
+    if (toggle) {
+      toggle.disabled = disabled;
+      toggle.setAttribute("aria-disabled", String(disabled));
+    }
   }
   close() {
     if (!this.open) return;
     this.open = false;
     document.removeEventListener("click", this.onDocClick);
+    document.removeEventListener("touchend", this.onDocClick);
     document.removeEventListener("keydown", this.onDocKeydown);
     this.render();
   }
@@ -946,38 +978,37 @@ var ScopePicker = class {
   }
   renderToggle() {
     const label = this.path || this.app.vault.getName();
-    const toggle = this.el.createDiv({
+    const toggle = this.el.createEl("button", {
       cls: "jev-scope-toggle",
       attr: {
-        role: "button",
-        tabindex: this.disabled ? "-1" : "0",
+        type: "button",
         "aria-expanded": String(this.open),
         "aria-disabled": String(this.disabled),
-        "aria-label": this.tr("batch.scopeToggle", { name: label })
+        "aria-label": this.tr("batch.scopeToggle", { name: label }),
+        title: this.tr("batch.scopeDesc")
       }
     });
+    toggle.disabled = this.disabled;
     (0, import_obsidian2.setIcon)(toggle, this.open ? "folder-open" : "folder");
     toggle.createSpan({ cls: "jev-scope-name", text: label });
     toggle.createSpan({ cls: "jev-scope-count", text: this.tr("batch.scopeNotes", { count: this.countNotes(this.path) }) });
     (0, import_obsidian2.setIcon)(toggle.createSpan({ cls: "jev-scope-caret" }), this.open ? "chevron-up" : "chevron-down");
-    const flip = () => {
+    const flip = (e) => {
+      e.stopPropagation();
       if (this.disabled) return;
       if (this.open) {
         this.close();
       } else {
         this.open = true;
-        document.addEventListener("click", this.onDocClick);
-        document.addEventListener("keydown", this.onDocKeydown);
         this.render();
+        window.setTimeout(() => {
+          document.addEventListener("click", this.onDocClick);
+          document.addEventListener("touchend", this.onDocClick);
+          document.addEventListener("keydown", this.onDocKeydown);
+        }, 0);
       }
     };
     toggle.onclick = flip;
-    toggle.onkeydown = (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        flip();
-      }
-    };
   }
   renderTrail(container) {
     if (!this.path) return;
@@ -1008,16 +1039,22 @@ var ScopePicker = class {
     if (current) {
       trail.createSpan({ cls: "jev-scope-crumb is-current", text: label });
     } else {
-      const crumb = trail.createEl("button", { cls: "jev-scope-crumb", text: label });
-      crumb.onclick = () => this.enter(path);
+      const crumb = trail.createEl("button", { cls: "jev-scope-crumb", text: label, attr: { type: "button" } });
+      crumb.onclick = (e) => {
+        e.stopPropagation();
+        this.enter(path);
+      };
     }
   }
   pick(row, icon, label, meta, onPick) {
-    const button = row.createEl("button", { cls: "jev-scope-pick" });
+    const button = row.createEl("button", { cls: "jev-scope-pick", attr: { type: "button" } });
     (0, import_obsidian2.setIcon)(button, icon);
     button.createSpan({ cls: "jev-scope-name", text: label });
     if (meta) button.createSpan({ cls: "jev-scope-count", text: meta });
-    button.onclick = onPick;
+    button.onclick = (e) => {
+      e.stopPropagation();
+      onPick();
+    };
   }
 };
 
@@ -1048,14 +1085,19 @@ var BatchTagModal = class extends import_obsidian3.Modal {
     this.running = false;
     this.closed = false;
     this.folder = "";
+    /** false: append eligible tags. true: the note ends up carrying exactly this round's result. */
+    this.overwrite = false;
+    this.modeButtons = [];
     this.processed = 0;
     this.modified = 0;
     this.added = 0;
+    this.removed = 0;
     this.failed = 0;
     this.unchanged = 0;
     this.total = 0;
     this.startedAt = 0;
     this.counts = /* @__PURE__ */ new Map();
+    this.refreshQueued = false;
     this.countIn = (path) => path ? this.counts.get(path) ?? 0 : this.files().length;
   }
   tr(key, params) {
@@ -1084,19 +1126,21 @@ var BatchTagModal = class extends import_obsidian3.Modal {
       },
       (path) => this.countIn(path)
     );
+    this.renderModeToggle();
     this.progress = new ProgressView(this.contentEl, this.plugin.settings.language);
     this.currentFile = this.contentEl.createDiv({ cls: "jev-batch-current-file" });
     this.resultsSection = this.contentEl.createDiv({ cls: "jev-batch-results is-hidden" });
     const stats = this.resultsSection.createDiv({ cls: "jev-batch-stats" });
-    this.metrics = ["batch.statScanned", "batch.statModified", "batch.statAdded", "batch.statFailed"].map((key) => {
+    this.metrics = ["batch.statAdded", "batch.statRemoved", "batch.statFailed"].map((key) => {
       const metric = stats.createDiv({ cls: "jev-stat-card" });
       const value = metric.createDiv({ cls: "jev-stat-num", text: "0" });
       metric.createDiv({ cls: "jev-stat-label", text: this.tr(key) });
       return value;
     });
     this.detail = this.resultsSection.createDiv({ cls: "jev-batch-detail" });
-    this.resultsSection.createEl("h3", { text: this.tr("batch.logHeader"), cls: "jev-log-heading" });
-    this.log = this.resultsSection.createDiv({ cls: "jev-batch-log", attr: { "aria-label": this.tr("batch.logHeader"), tabindex: "0" } });
+    this.logDetails = this.resultsSection.createEl("details", { cls: "jev-batch-log-details" });
+    this.logDetails.createEl("summary", { text: this.tr("batch.logHeader"), cls: "jev-log-heading" });
+    this.log = this.logDetails.createDiv({ cls: "jev-batch-log", attr: { "aria-label": this.tr("batch.logHeader"), tabindex: "0" } });
     this.addLog(this.tr("batch.startHint"));
     const footer = this.contentEl.createDiv({ cls: "jev-actions-footer" });
     this.stop = footer.createEl("button", { text: this.tr("batch.close") });
@@ -1108,6 +1152,38 @@ var BatchTagModal = class extends import_obsidian3.Modal {
     this.start.onclick = () => this.run();
     this.ready();
   }
+  /**
+   * Append or overwrite, chosen before the run starts. Overwrite is the mode
+   * the user asked for: a managed tag this round did not confirm is dropped,
+   * so a note carries the classification it actually earned this time.
+   */
+  renderModeToggle() {
+    const row = this.contentEl.createDiv({ cls: "jev-mode" });
+    row.createDiv({ cls: "jev-mode-label", text: this.tr("batch.modeLabel") });
+    const group = row.createDiv({ cls: "jev-mode-group", attr: { role: "radiogroup", "aria-label": this.tr("batch.modeLabel") } });
+    for (const mode of ["append", "overwrite"]) {
+      const button = group.createEl("button", { cls: "jev-mode-btn", text: this.tr(`batch.mode.${mode}`) });
+      button.setAttribute("role", "radio");
+      button.onclick = () => {
+        this.overwrite = mode === "overwrite";
+        this.updateModeToggle();
+      };
+      this.modeButtons.push(button);
+    }
+    row.createDiv({ cls: "jev-mode-desc", text: this.tr(`batch.mode.${this.overwrite ? "overwrite" : "append"}.hint`) });
+    this.updateModeToggle();
+  }
+  updateModeToggle() {
+    const modes = ["append", "overwrite"];
+    this.modeButtons.forEach((button, index) => {
+      const active = index === 1 === this.overwrite;
+      button.toggleClass("is-active", active);
+      button.setAttribute("aria-checked", String(active));
+      button.disabled = this.running;
+    });
+    const desc = this.contentEl?.querySelector(".jev-mode-desc");
+    if (desc) desc.setText(this.tr(`batch.mode.${this.overwrite ? "overwrite" : "append"}.hint`));
+  }
   updateModelLabel(concurrency = 1) {
     const base = `${this.plugin.activeModel.model} \xB7 ${Math.round(this.plugin.settings.confidenceThreshold * 100)}%`;
     this.modelLabel.setText(concurrency > 1 ? `${base} \xB7 ${this.tr("batch.concurrency", { count: concurrency })}` : base);
@@ -1115,7 +1191,7 @@ var BatchTagModal = class extends import_obsidian3.Modal {
   ready() {
     this.counts = countNotesByFolder(this.app.vault.getMarkdownFiles().map((file) => file.path));
     this.total = this.files().length;
-    this.processed = this.modified = this.added = this.failed = this.unchanged = 0;
+    this.processed = this.modified = this.added = this.removed = this.failed = this.unchanged = 0;
     this.startedAt = 0;
     this.refresh();
     this.currentFile.setText("");
@@ -1130,11 +1206,31 @@ var BatchTagModal = class extends import_obsidian3.Modal {
   }
   refresh() {
     if (this.closed) return;
-    [`${this.processed} / ${this.total}`, this.modified, this.added, this.failed].forEach((value, index) => this.metrics[index].setText(String(value)));
+    [this.added, this.removed, this.failed].forEach((value, index) => this.metrics[index].setText(String(value)));
     this.progress.update(this.processed, this.total);
+    this.tickTiming();
+  }
+  /** The wall clock part of the panel: elapsed time, estimate, unchanged count. */
+  tickTiming() {
+    if (this.closed) return;
     const elapsed = this.startedAt ? Date.now() - this.startedAt : 0;
     const eta = this.running && this.processed > 0 ? duration(elapsed / this.processed * (this.total - this.processed)) : "\u2014";
     this.detail.setText(this.tr("batch.timing", { elapsed: duration(elapsed), eta, unchanged: this.unchanged }));
+  }
+  /**
+   * Coalesces the refreshes a burst of finished workers would otherwise each
+   * trigger into one paint, so a parallel run repaints per frame instead of
+   * per note.
+   */
+  scheduleRefresh() {
+    if (this.closed || this.refreshQueued) return;
+    this.refreshQueued = true;
+    const paint = () => {
+      this.refreshQueued = false;
+      this.refresh();
+    };
+    if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(paint);
+    else window.setTimeout(paint, 0);
   }
   cancel() {
     this.controller?.abort();
@@ -1160,24 +1256,27 @@ var BatchTagModal = class extends import_obsidian3.Modal {
       this.ready();
       return;
     }
+    const managedKeys = new Set(session.tags.map((tag) => tagKey(tag.name)));
     const availableKeys = session.client.pool ? session.client.pool.available().length : 1;
     const concurrency = Math.max(1, Math.min(availableKeys, files.length, 8));
     this.ready();
     this.updateModelLabel(concurrency);
     this.log.empty();
     if (this.resultsSection) this.resultsSection.removeClass("is-hidden");
+    if (this.logDetails) this.logDetails.open = true;
     this.running = this.plugin.batchRunning = true;
     this.controller = this.plugin.createController();
     const signal = this.controller.signal;
     this.startedAt = Date.now();
     this.start.disabled = true;
     this.picker.setDisabled(true);
+    this.updateModeToggle();
     this.stop.setText(this.tr("batch.stopButton"));
     if (concurrency > 1) {
       const scopeName = this.folder || (this.app.vault.getName ? this.app.vault.getName() : "Vault");
       this.addLog(this.tr("batch.logStartParallel", { scope: scopeName, total: files.length, concurrency }));
     }
-    const timer = window.setInterval(() => this.refresh(), 1e3);
+    const timer = window.setInterval(() => this.tickTiming(), 1e3);
     let nextIndex = 0;
     const activeFiles = /* @__PURE__ */ new Set();
     const updateActiveFilesDisplay = () => {
@@ -1206,6 +1305,7 @@ var BatchTagModal = class extends import_obsidian3.Modal {
         activeFiles.add(file.path);
         updateActiveFilesDisplay();
         const addedNames = [];
+        const removedNames = [];
         let finished = false;
         try {
           const results = await this.plugin.evaluateFile(file, session, signal, (stage) => {
@@ -1215,16 +1315,19 @@ var BatchTagModal = class extends import_obsidian3.Modal {
           if (signal.aborted) break;
           const eligible = results.filter((result) => isEligible(result, session.threshold));
           if (concurrency === 1) this.progress.status.setText(this.tr("progress.writing"));
-          for (const result of eligible) {
+          const existing = await this.plugin.readFileTags(file);
+          const plan = planTagChanges(existing, eligible.map((result) => result.tagName), managedKeys, this.overwrite);
+          if (plan.add.length || plan.remove.length) {
             if (signal.aborted) break;
-            if (await this.plugin.addTagToFile(file, result.tagName)) {
-              this.added++;
-              addedNames.push(result.tagName);
-            }
+            const written = await this.plugin.applyTagPlan(file, plan);
+            addedNames.push(...written.added);
+            removedNames.push(...written.removed);
+            this.added += written.added.length;
+            this.removed += written.removed.length;
           }
           if (!signal.aborted) {
             finished = true;
-            if (!addedNames.length) {
+            if (!addedNames.length && !removedNames.length) {
               this.unchanged++;
               this.addLog(this.tr("batch.unchanged", { name: file.basename }));
             }
@@ -1238,12 +1341,11 @@ var BatchTagModal = class extends import_obsidian3.Modal {
         } finally {
           activeFiles.delete(file.path);
           updateActiveFilesDisplay();
-          if (addedNames.length) {
-            this.modified++;
-            this.addLog(this.tr("batch.logAddedTags", { name: file.basename, tags: addedNames.map((name) => `#${name}`).join(" \xB7 ") }), "success");
-          }
+          if (addedNames.length) this.addLog(this.tr("batch.logAddedTags", { name: file.basename, tags: addedNames.map((name) => `#${name}`).join(" \xB7 ") }), "success");
+          if (removedNames.length) this.addLog(this.tr("batch.logRemovedTags", { name: file.basename, tags: removedNames.map((name) => `#${name}`).join(" \xB7 ") }), "success");
+          if (addedNames.length || removedNames.length) this.modified++;
           if (finished) this.processed++;
-          this.refresh();
+          this.scheduleRefresh();
         }
         if (signal.aborted) break;
         await new Promise((resolve) => window.setTimeout(resolve, concurrency === 1 ? 80 : 30));
@@ -1258,10 +1360,11 @@ var BatchTagModal = class extends import_obsidian3.Modal {
       if (!this.closed) {
         const key = signal.aborted ? "batch.cancelled" : this.failed ? "batch.withErrors" : "batch.allDone";
         this.progress.status.setText(this.tr(key, { failed: this.failed }));
-        this.currentFile.setText(this.tr("batch.summary", { processed: this.processed, total: this.total, modified: this.modified, added: this.added }));
+        this.currentFile.setText(this.tr("batch.summary", { processed: this.processed, total: this.total, modified: this.modified, added: this.added, removed: this.removed }));
         this.refresh();
         this.start.disabled = this.stop.disabled = false;
         this.picker.setDisabled(false);
+        this.updateModeToggle();
         this.start.setText(this.tr("batch.rescanButton"));
         this.stop.setText(this.tr("batch.close"));
         new import_obsidian3.Notice(this.tr(key, { failed: this.failed }));
@@ -1381,6 +1484,7 @@ var TagModal = class extends import_obsidian4.Modal {
 };
 
 // src/settings.ts
+var SAVE_DEBOUNCE_MS = 300;
 var DEFAULT_SETTINGS = {
   provider: "typesafe",
   apiKeys: {
@@ -1399,6 +1503,7 @@ var DEFAULT_SETTINGS = {
 var JevTaggerSettingTab = class extends import_obsidian5.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
+    this.saveTimer = 0;
     this.plugin = plugin;
   }
   tr(key, params) {
@@ -1410,6 +1515,26 @@ var JevTaggerSettingTab = class extends import_obsidian5.PluginSettingTab {
   async setPoolKeys(keys) {
     this.plugin.settings.apiKeys[this.plugin.settings.provider] = keys;
     await this.plugin.saveSettings();
+  }
+  /**
+   * Persists after the user pauses instead of on every keystroke: the key
+   * fields and the threshold slider both fire onChange continuously, and
+   * saveData serialises the whole settings object and writes it to disk each
+   * time. Pasting fifty keys used to mean fifty writes.
+   */
+  saveSoon() {
+    window.clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => {
+      this.saveTimer = 0;
+      void this.plugin.saveSettings();
+    }, SAVE_DEBOUNCE_MS);
+  }
+  /** Writes anything still pending, so leaving the tab cannot lose an edit. */
+  flushSave() {
+    if (!this.saveTimer) return;
+    window.clearTimeout(this.saveTimer);
+    this.saveTimer = 0;
+    void this.plugin.saveSettings();
   }
   renderModels(container) {
     const tr = (key, params) => t(this.plugin.settings.language, key, params);
@@ -1435,7 +1560,7 @@ var JevTaggerSettingTab = class extends import_obsidian5.PluginSettingTab {
         profile.model = val;
         const found = this.plugin.settings.models.find((m) => m.id === this.plugin.settings.provider);
         if (found) found.model = val;
-        await this.plugin.saveSettings();
+        this.saveSoon();
       });
     });
     let keyInput;
@@ -1468,7 +1593,8 @@ var JevTaggerSettingTab = class extends import_obsidian5.PluginSettingTab {
       keyInput.spellcheck = false;
       text.setPlaceholder(defaultPlaceholder).setValue(currentKeys.join(", ")).onChange(async (value) => {
         const parsed = parseApiKeys(value);
-        await this.setPoolKeys(parsed);
+        this.plugin.settings.apiKeys[this.plugin.settings.provider] = parsed;
+        this.saveSoon();
         updateCountHint(parsed.length);
         if (batchTextarea) batchTextarea.value = parsed.join("\n");
         updateBatchCount(parsed.length);
@@ -1531,13 +1657,12 @@ sk-...
     });
     batchTextarea.value = currentKeys.join("\n");
     batchTextarea.addEventListener("input", () => {
-      void (async () => {
-        const parsed = parseApiKeys(batchTextarea.value);
-        await this.setPoolKeys(parsed);
-        keyInput.value = parsed.join(", ");
-        updateCountHint(parsed.length);
-        updateBatchCount(parsed.length);
-      })();
+      const parsed = parseApiKeys(batchTextarea.value);
+      this.plugin.settings.apiKeys[this.plugin.settings.provider] = parsed;
+      this.saveSoon();
+      keyInput.value = parsed.join(", ");
+      updateCountHint(parsed.length);
+      updateBatchCount(parsed.length);
     });
     const batchActions = batchContainer.createDiv({ cls: "jev-key-batch-actions" });
     const pasteBtn = batchActions.createEl("button", {
@@ -1644,6 +1769,7 @@ sk-...
     }
   }
   display() {
+    this.flushSave();
     const scrollSnapshots = this.getScrollSnapshots();
     const { containerEl } = this;
     containerEl.empty();
@@ -1669,10 +1795,10 @@ sk-...
       text: `${currentPct}%`
     });
     thresholdSetting.addSlider(
-      (slider) => slider.setLimits(0.1, 0.95, 0.05).setValue(this.plugin.settings.confidenceThreshold).onChange(async (value) => {
+      (slider) => slider.setLimits(0.1, 0.95, 0.05).setValue(this.plugin.settings.confidenceThreshold).onChange((value) => {
         this.plugin.settings.confidenceThreshold = value;
         badgeEl.setText(`${Math.round(value * 100)}%`);
-        await this.plugin.saveSettings();
+        this.saveSoon();
       })
     );
     thresholdSetting.controlEl.prepend(badgeEl);
@@ -1707,23 +1833,44 @@ sk-...
       addBtn.onclick = () => {
         new TagModal(this.app, this.plugin, void 0, () => this.display()).open();
       };
-      const enableAllBtn = toolbarButtons.createEl("button", {
-        cls: "jev-tag-action-btn",
-        text: t(lang, "settings.tagLibrary.enableAll")
+      const bulk = toolbarButtons.createDiv({ cls: "jev-tag-bulk" });
+      const bulkToggle = bulk.createEl("button", {
+        cls: "jev-tag-action-btn jev-tag-bulk-toggle",
+        attr: {
+          type: "button",
+          "aria-haspopup": "true",
+          "aria-expanded": "false",
+          "aria-label": t(lang, "settings.tagLibrary.bulkLabel"),
+          title: t(lang, "settings.tagLibrary.bulkLabel")
+        }
       });
-      enableAllBtn.onclick = async () => {
-        tags.forEach((tag) => tag.enabled = true);
+      (0, import_obsidian5.setIcon)(bulkToggle, "more-horizontal");
+      const bulkMenu = bulk.createDiv({ cls: "jev-tag-bulk-menu is-hidden" });
+      const applyBulk = async (enabled) => {
+        tags.forEach((tag) => tag.enabled = enabled);
         await this.plugin.saveSettings();
         this.display();
       };
-      const disableAllBtn = toolbarButtons.createEl("button", {
-        cls: "jev-tag-action-btn",
-        text: t(lang, "settings.tagLibrary.disableAll")
-      });
-      disableAllBtn.onclick = async () => {
-        tags.forEach((tag) => tag.enabled = false);
-        await this.plugin.saveSettings();
-        this.display();
+      for (const [key, enabled] of [["settings.tagLibrary.enableAll", true], ["settings.tagLibrary.disableAll", false]]) {
+        const item = bulkMenu.createEl("button", { cls: "jev-tag-bulk-item", text: t(lang, key), attr: { type: "button" } });
+        item.onclick = () => void applyBulk(enabled);
+      }
+      const closeBulk = () => {
+        bulkMenu.addClass("is-hidden");
+        bulkToggle.setAttribute("aria-expanded", "false");
+      };
+      bulkToggle.onclick = (event) => {
+        event.stopPropagation();
+        const opening = bulkMenu.hasClass("is-hidden");
+        document.querySelectorAll(".jev-tag-bulk-menu:not(.is-hidden)").forEach((menu) => {
+          menu.addClass("is-hidden");
+          menu.parentElement?.querySelector(".jev-tag-bulk-toggle")?.setAttribute("aria-expanded", "false");
+        });
+        if (opening) {
+          bulkMenu.removeClass("is-hidden");
+          bulkToggle.setAttribute("aria-expanded", "true");
+          window.setTimeout(() => document.addEventListener("click", closeBulk, { once: true }), 0);
+        }
       };
       const tagGrid = containerEl.createDiv({ cls: "jev-tag-library-grid" });
       tags.forEach((tag, index) => {
@@ -1739,32 +1886,37 @@ sk-...
         if (tag.instructions) {
           nameEl.title = tag.instructions;
         }
-        const toggleContainer = tagCard.createDiv({ cls: "jev-tag-card-toggle" });
-        new import_obsidian5.Setting(toggleContainer).addToggle((toggle) => {
-          toggle.toggleEl.setAttribute("aria-label", `#${tag.name}`);
-          toggle.setValue(tag.enabled).onChange(async (val) => {
-            tags[index].enabled = val;
-            tagCard.toggleClass("is-enabled", val);
-            tagCard.toggleClass("is-disabled", !val);
-            await this.plugin.saveSettings();
-            const updatedEnabled = tags.filter((item) => item.enabled).length;
-            statsEl.setText(
-              t(lang, "settings.tagLibrary.stats", { total: totalTags, enabled: updatedEnabled })
-            );
-          });
-        }).addExtraButton((btn) => {
-          btn.setIcon("pencil").setTooltip(t(lang, "settings.tagLibrary.editTooltip")).onClick(() => {
-            new TagModal(this.app, this.plugin, tag, () => {
-              this.display();
-            }).open();
-          });
-        }).addExtraButton((btn) => {
-          btn.setIcon("trash-2").setTooltip(t(lang, "settings.tagLibrary.deleteTooltip")).onClick(() => {
-            new DeleteTagConfirmModal(this.app, this.plugin, tag, () => {
-              this.display();
-            }).open();
-          });
+        const controls = tagCard.createDiv({ cls: "jev-tag-card-toggle" });
+        const toggle = controls.createEl("input", {
+          cls: "jev-tag-switch",
+          attr: { type: "checkbox", "aria-label": `#${tag.name}` }
         });
+        toggle.checked = tag.enabled;
+        toggle.onchange = () => {
+          const enabled = toggle.checked;
+          tags[index].enabled = enabled;
+          tagCard.toggleClass("is-enabled", enabled);
+          tagCard.toggleClass("is-disabled", !enabled);
+          this.saveSoon();
+          const updatedEnabled = tags.filter((item) => item.enabled).length;
+          statsEl.setText(
+            t(lang, "settings.tagLibrary.stats", { total: totalTags, enabled: updatedEnabled })
+          );
+        };
+        const remove = controls.createEl("button", {
+          cls: "jev-tag-delete clickable-icon",
+          attr: {
+            type: "button",
+            "aria-label": t(lang, "settings.tagLibrary.deleteTooltip"),
+            title: t(lang, "settings.tagLibrary.deleteTooltip")
+          }
+        });
+        (0, import_obsidian5.setIcon)(remove, "trash-2");
+        remove.onclick = () => {
+          new DeleteTagConfirmModal(this.app, this.plugin, tag, () => {
+            this.display();
+          }).open();
+        };
       });
     } else {
       const emptyEl = containerEl.createDiv({ cls: "jev-tag-empty-state" });
@@ -2263,107 +2415,142 @@ var JevTaggerPlugin = class extends import_obsidian7.Plugin {
     }
   }
   /**
-   * Adds a tag to the YAML frontmatter using Obsidian's processFrontMatter.
-   *
-   * The empty block is created first on purpose: processFrontMatter writes
-   * properties as plain body text into a file that has no frontmatter yet, so
-   * without it a tag on such a note lands in the note instead of in the YAML.
+   * Adds one tag to the note. The empty frontmatter block is created first on
+   * purpose: processFrontMatter writes properties as plain body text into a
+   * file that has no frontmatter yet, so without it a tag on such a note
+   * lands in the note instead of in the YAML.
    */
   async addTagToFile(file, newTag) {
-    const tag = newTag.replace(/^#/, "").trim();
-    if (!tag) return false;
+    const result = await this.applyTagPlan(file, { add: [newTag], remove: [] });
+    return result.added.length > 0;
+  }
+  /**
+   * Every tag a note carries today: the frontmatter list and the inline
+   * #tags of the body. Both are read because Obsidian counts both as tags of
+   * the note, so a classification round has to compare against both.
+   *
+   * The metadata cache answers this without touching the disk whenever it
+   * already knows the note. A note the cache has not parsed yet, or a tag
+   * shape the cache does not expose, falls back to reading the file, so the
+   * answer is never narrower than what the file really says.
+   */
+  async readFileTags(file) {
+    const cached = this.cachedFileTags(file);
+    if (cached) return cached;
+    const { frontmatter, body } = splitFrontmatter(await this.app.vault.read(file));
+    const names = [...parseFrontmatterTags(frontmatter), ...inlineTags(body)];
+    const seen = /* @__PURE__ */ new Set();
+    return names.filter((name) => {
+      const key = tagKey(name);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+  /** The cache's view of a note's tags, or null when it has none to offer. */
+  cachedFileTags(file) {
+    const cache = this.app.metadataCache?.getFileCache ? this.app.metadataCache.getFileCache(file) : null;
+    if (!cache) return null;
+    const tags = (0, import_obsidian7.getAllTags)(cache);
+    if (!tags) return null;
+    const seen = /* @__PURE__ */ new Set();
+    const names = [];
+    for (const raw of tags) {
+      const name = String(raw).replace(/^#/, "").trim();
+      if (!name) continue;
+      const key = tagKey(name);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      names.push(name);
+    }
+    return names;
+  }
+  /**
+   * Writes one round's plan in a single pass over the note.
+   *
+   * The file is read once, the inline tags the plan drops are removed from
+   * that same content, and the frontmatter additions and removals then go
+   * through one processFrontMatter transaction. Adding and removing tag by
+   * tag instead would re-read the file and rewrite the YAML once per tag.
+   *
+   * The result reports what actually landed, so a caller can count and log
+   * real changes instead of assuming the plan was applied as written.
+   */
+  async applyTagPlan(file, plan) {
+    const additions = plan.add.map((tag) => tag.replace(/^#/, "").trim()).filter(Boolean);
+    const removals = plan.remove.map((tag) => tag.replace(/^#/, "").trim()).filter(Boolean);
+    if (!additions.length && !removals.length) return { added: [], removed: [], modified: false };
+    const added = [];
+    const removed = [];
     const content = await this.app.vault.read(file);
-    const ready = withEmptyFrontmatter(content);
-    if (ready !== content) await this.app.vault.modify(file, ready);
-    let modified = false;
-    await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
-      let currentTags = [];
-      const rawTags = frontmatter["tags"];
-      if (rawTags) {
-        if (Array.isArray(rawTags)) {
-          currentTags = rawTags.map((t2) => String(t2).replace(/^#/, ""));
-        } else if (typeof rawTags === "string") {
-          currentTags = rawTags.split(/[\s,]+/).map((t2) => t2.replace(/^#/, ""));
+    const { frontmatter, body } = splitFrontmatter(content);
+    let nextBody = body;
+    for (const tag of removals) nextBody = stripInlineTag(nextBody, tag);
+    if (nextBody !== body) {
+      const next = frontmatter + nextBody;
+      if (next !== content) {
+        await this.app.vault.modify(file, next);
+        for (const tag of removals) removed.push(tag);
+      }
+    }
+    if (additions.length || removals.length && hasFrontmatter(content)) {
+      const current = await this.app.vault.read(file);
+      const ready = additions.length ? withEmptyFrontmatter(current) : current;
+      if (ready !== current) await this.app.vault.modify(file, ready);
+      await this.app.fileManager.processFrontMatter(file, (fm) => {
+        const written = this.writeFrontmatterTags(fm, additions, removals);
+        for (const tag of written.added) if (!added.includes(tag)) added.push(tag);
+        for (const tag of written.removed) if (!removed.includes(tag)) removed.push(tag);
+      });
+    }
+    return { added, removed, modified: added.length > 0 || removed.length > 0 };
+  }
+  /**
+   * Applies additions and removals to the `tags` and `tag` frontmatter keys.
+   * Returns what changed, so a plan that is already satisfied leaves the note
+   * byte for byte identical.
+   */
+  writeFrontmatterTags(frontmatter, additions, removals) {
+    const added = [];
+    const removed = [];
+    if (!frontmatter) return { added, removed };
+    const readKey = (key) => {
+      const raw = frontmatter[key];
+      if (!raw) return [];
+      if (Array.isArray(raw)) return raw.map((value) => String(value).replace(/^#/, "").trim());
+      if (typeof raw === "string") return raw.split(/[\s,]+/).map((value) => value.replace(/^#/, "").trim()).filter(Boolean);
+      return [];
+    };
+    const removalKeys = new Set(removals.map(tagKey));
+    for (const key of ["tags", "tag"]) {
+      const current = readKey(key);
+      if (!current.length && !additions.length) continue;
+      for (const tag of current.filter((value) => removalKeys.has(tagKey(value)))) removed.push(tag);
+      const next = current.filter((value) => !removalKeys.has(tagKey(value)));
+      const present = new Set(next.map(tagKey));
+      if (key === "tags") {
+        for (const tag of additions) {
+          if (present.has(tagKey(tag))) continue;
+          present.add(tagKey(tag));
+          next.push(tag);
+          added.push(tag);
         }
       }
-      if (!currentTags.includes(tag)) {
-        currentTags.push(tag);
-        modified = true;
+      if (next.length !== current.length || next.some((tag, index) => tag !== current[index])) {
+        frontmatter[key] = next;
       }
-      frontmatter["tags"] = currentTags;
-    });
-    return modified;
+    }
+    return { added, removed };
   }
   /**
    * Removes a tag from the frontmatter and from the note body.
    *
-   * The body is cleaned first and the frontmatter second, so the inline edit
-   * always runs against the content that was just read. processFrontMatter is
-   * only called for files that really have a block: on a file without one it
-   * would write properties as plain body text, which is the mirror image of
-   * the bug addTagToFile guards against.
+   * Kept as the single tag entry point for callers outside a batch round;
+   * it now goes through applyTagPlan so both paths write the same way.
    */
   async removeTagFromFile(file, tagToRemove) {
-    let modified = false;
-    const cleanTag = tagToRemove.replace(/^#/, "").trim();
-    if (!cleanTag) return false;
-    if (this.app.vault?.read && this.app.vault?.modify) {
-      try {
-        const { frontmatter, body } = splitFrontmatter(await this.app.vault.read(file));
-        const escaped = cleanTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const inlineRegex = new RegExp(`(^|\\s)#${escaped}(?=[\\s,\uFF0C.\u3002!\uFF01?\uFF1F:\uFF1A;\uFF1B"'\`\\]\\)\\>\\<]|$)(?!\\/)`, "g");
-        if (inlineRegex.test(body)) {
-          const updatedBody = body.replace(inlineRegex, (_match, prefix) => {
-            const strPrefix = String(prefix || "");
-            return strPrefix.includes("\n") ? strPrefix : "";
-          });
-          if (updatedBody !== body) {
-            await this.app.vault.modify(file, frontmatter + updatedBody);
-            modified = true;
-          }
-        }
-      } catch {
-      }
-    }
-    if (this.app.fileManager?.processFrontMatter && await this.hasFrontmatterBlock(file)) {
-      await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
-        if (!frontmatter) return;
-        const rawTags = frontmatter["tags"];
-        if (rawTags) {
-          let currentTags = [];
-          if (Array.isArray(rawTags)) {
-            currentTags = rawTags.map((t2) => String(t2).replace(/^#/, "").trim());
-          } else if (typeof rawTags === "string") {
-            currentTags = rawTags.split(/[\s,]+/).map((t2) => t2.replace(/^#/, "").trim());
-          }
-          const initialLength = currentTags.length;
-          currentTags = currentTags.filter((t2) => t2 !== cleanTag);
-          if (currentTags.length !== initialLength) {
-            modified = true;
-            frontmatter["tags"] = currentTags;
-          }
-        }
-        const rawTag = frontmatter["tag"];
-        if (rawTag) {
-          let currentTags = [];
-          if (Array.isArray(rawTag)) {
-            currentTags = rawTag.map((t2) => String(t2).replace(/^#/, "").trim());
-          } else if (typeof rawTag === "string") {
-            currentTags = rawTag.split(/[\s,]+/).map((t2) => t2.replace(/^#/, "").trim());
-          }
-          const initialLength = currentTags.length;
-          currentTags = currentTags.filter((t2) => t2 !== cleanTag);
-          if (currentTags.length !== initialLength) {
-            modified = true;
-            frontmatter["tag"] = currentTags;
-          }
-        }
-      });
-    }
-    return modified;
-  }
-  async hasFrontmatterBlock(file) {
-    return this.app.vault?.read ? splitFrontmatter(await this.app.vault.read(file)).frontmatter !== "" : false;
+    const result = await this.applyTagPlan(file, { add: [], remove: [tagToRemove] });
+    return result.removed.length > 0;
   }
   /**
    * Notes whose metadata cache actually reports the tag, whether it sits in the
@@ -2371,14 +2558,12 @@ var JevTaggerPlugin = class extends import_obsidian7.Plugin {
    * never reported: guessing would add the tag to notes that never had it.
    */
   notesWithTag(tag) {
-    const cleanTag = tag.replace(/^#/, "").trim();
+    const key = tagKey(tag);
     return this.app.vault.getMarkdownFiles().filter((file) => {
       const cache = this.app.metadataCache?.getFileCache ? this.app.metadataCache.getFileCache(file) : null;
       if (!cache) return false;
       const tags = (0, import_obsidian7.getAllTags)(cache) || [];
-      return tags.some(
-        (found) => found.replace(/^#/, "").trim() === cleanTag
-      );
+      return tags.some((found) => tagKey(String(found)) === key);
     });
   }
   /**
@@ -2404,8 +2589,7 @@ var JevTaggerPlugin = class extends import_obsidian7.Plugin {
     }
     const notes = this.notesWithTag(oldName);
     for (const file of notes) {
-      await this.removeTagFromFile(file, oldName);
-      await this.addTagToFile(file, newName);
+      await this.applyTagPlan(file, { add: [newName], remove: [oldName] });
     }
     const generated = this.generatedCriteria(target, oldName, newName);
     if (generated) Object.assign(target, generated);

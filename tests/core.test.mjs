@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { build } from 'esbuild';
 
-const built = await build({ stdin: { contents: `export * from './src/modelClient'; export * from './src/keyPool'; export * from './src/keyProbe'; export * from './src/frontmatter'; export * from './src/batchTagModal'; export {default as PluginClass} from './src/main';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', external: ['obsidian'], write: false });
+const built = await build({ stdin: { contents: `export * from './src/modelClient'; export * from './src/keyPool'; export * from './src/keyProbe'; export * from './src/frontmatter'; export * from './src/tags'; export * from './src/batchTagModal'; export {default as PluginClass} from './src/main';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', external: ['obsidian'], write: false });
 const element = () => ({ text: '', setText(value) { this.text = value; }, empty() {}, title: '', disabled: false });
 function load(request = async () => ({ status: 200, json: {} }), timers = {}) {
  const module = { exports: {} };
@@ -13,6 +13,8 @@ function load(request = async () => ({ status: 200, json: {} }), timers = {}) {
  vm.runInNewContext(built.outputFiles[0].text, { window: win, module, exports: module.exports, require: () => obsidian, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, console, ...timers });
  return module.exports;
 }
+/** The bundle runs in its own vm realm, so compare plain copies. */
+const plain = value => JSON.parse(JSON.stringify(value));
 const tag = (name = 'AI') => ({ name, enabled: true, instructions: 'Classify', matchCriteria: 'AI research', otherCriteria: 'Other topics' });
 const decision = (overrides = {}) => ({ tagName: 'AI', isMatch: true, probability: .9, reason: 'Relevant', ...overrides });
 const answer = (overrides = {}) => ({ answers: { q_AI: { type: 'choice', choice: 'match', confidence: .9, probabilities: { match: .9, other: .1 }, ...overrides } } });
@@ -131,10 +133,13 @@ function batch(api, overrides = {}, paths = ['one.md', 'two.md']) {
  const session = { client: { profile }, tags: [tag()], threshold: .7 };
  const plugin = { activeModel: profile, settings: { language: 'en', confidenceThreshold: .7 }, batchRunning: false,
   createEvaluationSession: () => session, createController: () => new AbortController(), releaseController() {},
-  evaluateFile: async () => [decision()], addTagToFile: async () => true, errorText: e => e.code || e.message, ...overrides };
+  evaluateFile: async () => [decision()], readFileTags: async () => [],
+  /** What a batch round now writes: one plan per note, one result back. */
+  applyTagPlan: async (_file, plan) => ({ added: [...plan.add], removed: [...plan.remove], modified: plan.add.length + plan.remove.length > 0 }),
+  errorText: e => e.code || e.message, ...overrides };
  const modal = new api.BatchTagModal({ vault: { getMarkdownFiles: () => files } }, plugin);
  modal.progress = { status: element(), value: 0, stage() {}, update(n, total) { this.value = total ? Math.floor(n / total * 100) : 0; } };
- modal.metrics = [element(), element(), element(), element()];
+ modal.metrics = [element(), element(), element()];
  for (const key of ['detail', 'modelLabel', 'currentFile', 'log', 'start', 'stop']) modal[key] = element();
  modal.picker = { setDisabled() {} };
  modal.entries = []; modal.addLog = (message, state) => modal.entries.push({ message, state });
@@ -148,20 +153,20 @@ test('batch progress advances only after completed processing and counts errors 
 });
 test('stop during evaluation preserves incomplete progress and never writes returned tags', async () => {
  const api = load(); let finish; let writes = 0;
- const { modal, plugin } = batch(api, { evaluateFile: () => new Promise(resolve => { finish = resolve; }), addTagToFile: async () => { writes++; return true; } });
+ const { modal, plugin } = batch(api, { evaluateFile: () => new Promise(resolve => { finish = resolve; }), applyTagPlan: async () => { writes++; return { added: ['AI'], removed: [], modified: true }; } });
  const pending = modal.run(); modal.cancel(); finish([decision()]); await pending;
  assert.equal(writes, 0); assert.equal(modal.processed, 0); assert.equal(modal.progress.value, 0); assert.match(modal.progress.status.text, /Stopped/); assert.equal(plugin.batchRunning, false);
 });
-test('stop during a write counts the completed write and prevents subsequent writes', async () => {
+test('a write that is already in flight when the run stops still counts', async () => {
  const api = load(); let finish; let writes = 0;
- const { modal } = batch(api, { evaluateFile: async () => [decision(), decision({ tagName: 'second' })], addTagToFile: () => { writes++; return new Promise(resolve => { finish = resolve; }); } });
- const pending = modal.run(); await new Promise(setImmediate); modal.cancel(); finish(true); await pending;
- assert.equal(writes, 1); assert.equal(modal.modified, 1); assert.equal(modal.added, 1); assert.equal(modal.processed, 0);
+ const { modal } = batch(api, { evaluateFile: async () => [decision()], applyTagPlan: () => { writes++; return new Promise(resolve => { finish = resolve; }); } });
+ const pending = modal.run(); await new Promise(setImmediate); modal.cancel(); finish({ added: ['AI'], removed: [], modified: true }); await pending;
+ assert.equal(writes, 1, 'one plan per note, not one write per tag'); assert.equal(modal.modified, 1); assert.equal(modal.added, 1); assert.equal(modal.processed, 0);
 });
-test('partial write failure still reports committed tags and failure', async () => {
+test('a failed write is reported as a failure and adds nothing', async () => {
  const api = load(); let writes = 0;
- const { modal } = batch(api, { evaluateFile: async () => [decision(), decision({ tagName: 'second' })], addTagToFile: async () => { if (++writes === 2) throw new Error('disk'); return true; } }, ['one.md']);
- await modal.run(); assert.equal(modal.failed, 1); assert.equal(modal.modified, 1); assert.equal(modal.added, 1);
+ const { modal } = batch(api, { evaluateFile: async () => [decision(), decision({ tagName: 'second' })], applyTagPlan: async () => { writes++; throw new Error('disk'); } }, ['one.md']);
+ await modal.run(); assert.equal(writes, 1, 'both tags go into one plan'); assert.equal(modal.failed, 1); assert.equal(modal.modified, 0); assert.equal(modal.added, 0);
 });
 test('authentication failure halts remaining batch; empty scope and concurrent batch do no work', async () => {
  const api = load(); let calls = 0;
@@ -181,7 +186,7 @@ test('a pool that cannot serve any more stops the batch instead of failing note 
  assert.equal(calls, 4); assert.equal(flaky.progress.value, 100);
 });
 test('unchanged notes and rescans reset metrics', async () => {
- const api = load(); const { modal } = batch(api, { addTagToFile: async () => false }, ['one.md']);
+ const api = load(); const { modal } = batch(api, { applyTagPlan: async () => ({ added: [], removed: [], modified: false }) }, ['one.md']);
  await modal.run(); assert.equal(modal.unchanged, 1); assert.equal(modal.modified, 0); await modal.run(); assert.equal(modal.processed, 1); assert.equal(modal.unchanged, 1);
 });
 test('multi-key batch runs parallel workers and distributes load across keys', async () => {
@@ -222,6 +227,83 @@ test('key pool balances concurrent in-flight requests across distinct accounts',
  pool.release('key-a');
  pool.release('key-b');
  pool.release('key-c');
+});
+test('a round appends what it confirmed and never drops anything in append mode', () => {
+ const { planTagChanges } = load();
+ const managed = new Set(['ai', 'ml']);
+ const plan = planTagChanges(['AI', 'ML', 'hand-written'], ['AI', 'CV'], managed, false);
+ assert.deepEqual(plain(plan), { add: ['CV'], remove: [] }, 'hand written tags are never candidates for removal');
+});
+test('overwrite leaves a note carrying exactly the tags this round confirmed', () => {
+ const { planTagChanges } = load();
+ const managed = new Set(['ai', 'ml', 'cv']);
+ const plan = planTagChanges(['AI', 'ML', 'hand-written'], ['AI', 'CV'], managed, true);
+ assert.deepEqual(plain(plan), { add: ['CV'], remove: ['ML'] }, 'a managed tag below threshold is dropped, an unowned tag is kept');
+ assert.deepEqual(plain(planTagChanges(['AI'], [], managed, true)), { add: [], remove: ['AI'] }, 'nothing confirmed clears every managed tag');
+ assert.deepEqual(plain(planTagChanges(['AI'], ['ai'], managed, true)), { add: [], remove: [] }, 'the same tag in a different case is not a change');
+});
+test('a tag the library never owned is out of reach of both modes', () => {
+ const { planTagChanges } = load();
+ assert.deepEqual(plain(planTagChanges(['inbox'], ['AI'], new Set(['ai']), true)), { add: ['AI'], remove: [] });
+});
+test('frontmatter tags are read from every shape Obsidian writes them in', () => {
+ const { parseFrontmatterTags, tagList } = load();
+ assert.deepEqual(plain(parseFrontmatterTags('---\ntags:\n  - AI\n  - ml\ntitle: Keep\n---\n')), ['AI', 'ml']);
+ assert.deepEqual(plain(parseFrontmatterTags('---\ntags: [AI, "#ml"]\n---\n')), ['AI', 'ml'], 'bracketed inline lists');
+ assert.deepEqual(plain(parseFrontmatterTags('---\ntags: AI\n---\n')), ['AI'], 'a single string');
+ assert.deepEqual(plain(parseFrontmatterTags('---\ntitle: Keep\naliases:\n  - AI\n---\n')), [], 'a list under another key is not a tag');
+ assert.deepEqual(plain(parseFrontmatterTags('')), []);
+ assert.deepEqual(plain(tagList(['#AI', 'ai', ' ML '])), ['AI', 'ML'], 'normalised and de-duplicated case-insensitively');
+});
+test('a note is read with its frontmatter tags and its inline tags together', async () => {
+ const api = load(); const plugin = new api.PluginClass();
+ const files = { 'note.md': '---\ntags:\n  - AI\n---\nBody mentions #CV and #ai again.\n' };
+ plugin.app = vaultWith(files).app;
+ assert.deepEqual([...await plugin.readFileTags({ path: 'note.md' })], ['AI', 'CV'], 'the period after #CV. is sentence punctuation, not part of the tag');
+});
+test('overwrite removes the tags a round no longer confirms and keeps the rest', async () => {
+ const api = load(); const plugin = new api.PluginClass();
+ const files = { 'note.md': '---\ntags:\n  - AI\n  - ML\n  - hand-written\n---\nA note about #CV.\n' };
+ plugin.app = vaultWith(files).app;
+ const file = { path: 'note.md' };
+ const existing = await plugin.readFileTags(file);
+ const managed = new Set(['ai', 'ml']);
+ const written = await plugin.applyTagPlan(file, api.planTagChanges(existing, ['AI', 'CV'], managed, true));
+ assert.deepEqual(plain(written), { added: [], removed: ['ML'], modified: true }, 'the note already carries #CV inline, so only ML is dropped');
+ assert.equal(files['note.md'], '---\ntags:\n  - AI\n  - hand-written\n---\nA note about #CV.\n', 'ML is gone, the inline #CV the note already carried is left where it is');
+ const again = await plugin.applyTagPlan(file, api.planTagChanges(await plugin.readFileTags(file), ['AI', 'CV'], managed, true));
+ assert.deepEqual(plain(again), { added: [], removed: [], modified: false }, 'a second identical round writes nothing');
+});
+test('a stopped batch never removes a tag it did not confirm', async () => {
+ const api = load(); let finish; let removals = 0;
+ const { modal } = batch(api, {
+  readFileTags: async () => ['ML'],
+  createEvaluationSession: () => ({ client: { profile }, tags: [tag(), tag('ML')], threshold: .7 }),
+  evaluateFile: () => new Promise(resolve => { finish = resolve; }),
+  applyTagPlan: async (_file, plan) => { removals += plan.remove.length; return { added: [], removed: [...plan.remove], modified: true }; },
+ });
+ modal.overwrite = true;
+ const pending = modal.run();
+ await new Promise(setImmediate);
+ modal.cancel();
+ finish([decision()]);
+ await pending;
+ assert.equal(removals, 0);
+ assert.equal(modal.processed, 0);
+});
+test('an overwrite run reports the tags it dropped next to the ones it added', async () => {
+ const api = load();
+ const { modal } = batch(api, {
+  readFileTags: async () => ['ML', 'hand-written'],
+  createEvaluationSession: () => ({ client: { profile }, tags: [tag(), tag('ML')], threshold: .7 }),
+  evaluateFile: async () => [decision()],
+ }, ['one.md']);
+ modal.overwrite = true;
+ await modal.run();
+ assert.equal(modal.added, 1); assert.equal(modal.removed, 1);
+ assert.equal(modal.modified, 1, 'a note that only lost tags still counts as updated');
+ assert.equal(modal.unchanged, 0);
+ assert.ok(modal.entries.some(entry => /Removed/.test(entry.message) && /#ML/.test(entry.message)));
 });
 test('frontmatter writes preserve other fields and existing tags, avoid duplicates', async () => {
  const api = load(); const plugin = new api.PluginClass(); const data = { tags: ['old'], title: 'Keep', nested: { key: 1 } };
@@ -621,4 +703,103 @@ test('renaming rejects names that clash, break the rule, or do not exist', async
  await assert.rejects(plugin.renameTag('Nope', 'New'), /is not in the library/);
  assert.deepEqual([...plugin.settings.tags].map(tag => tag.name), ['AI', 'ML']);
  assert.deepEqual({ ...(await plugin.renameTag('AI', 'AI')) }, { notes: 0, from: 'AI', to: 'AI' }, 'renaming to the same name is a no-op');
+});
+
+test('one round reads the note once and writes the YAML once, whatever the tag count', async () => {
+ const api = load(); const plugin = new api.PluginClass();
+ const files = { 'note.md': '---\ntags:\n  - AI\n  - ML\n  - CV\n---\nBody\n' };
+ let reads = 0; let transactions = 0;
+ const inner = vaultWith(files).app;
+ plugin.app = {
+  vault: { read: async file => { reads++; return inner.vault.read(file); }, modify: inner.vault.modify },
+  fileManager: { processFrontMatter: async (file, fn) => { transactions++; return inner.fileManager.processFrontMatter(file, fn); } },
+ };
+ const written = await plugin.applyTagPlan({ path: 'note.md' }, { add: ['X', 'Y', 'Z'], remove: ['ML', 'CV'] });
+ assert.deepEqual(plain(written), { added: ['X', 'Y', 'Z'], removed: ['ML', 'CV'], modified: true });
+ assert.equal(transactions, 1, 'five tag changes share one frontmatter transaction');
+ assert.equal(reads, 2, 'one read to plan the edit, one read processFrontMatter itself needs');
+ assert.equal(files['note.md'], '---\ntags:\n  - AI\n  - X\n  - Y\n  - Z\n---\nBody\n');
+});
+test('a plan that is already satisfied reads the note but writes nothing', async () => {
+ const api = load(); const plugin = new api.PluginClass();
+ const files = { 'note.md': '---\ntags:\n  - AI\n---\nBody\n' };
+ let writes = 0;
+ const inner = vaultWith(files).app;
+ plugin.app = {
+  vault: { read: inner.vault.read, modify: async (file, content) => { writes++; return inner.vault.modify(file, content); } },
+  fileManager: { processFrontMatter: async (file, fn) => { const before = files[file.path]; await inner.fileManager.processFrontMatter(file, fn); if (files[file.path] !== before) writes++; } },
+ };
+ const written = await plugin.applyTagPlan({ path: 'note.md' }, { add: ['AI'], remove: [] });
+ assert.deepEqual(plain(written), { added: [], removed: [], modified: false });
+ assert.equal(writes, 0, 'an idempotent plan must not touch the file');
+});
+test('stripInlineTag drops one tag case insensitively and leaves paths and neighbours alone', () => {
+ const { stripInlineTag } = load();
+ assert.equal(stripInlineTag('a #AI b #Other c', 'AI'), 'a b #Other c');
+ assert.equal(stripInlineTag('a #ai b', 'AI'), 'a b', 'the rule name and the inline tag differ in case');
+ assert.equal(stripInlineTag('keep #AI/notes here', 'AI'), 'keep #AI/notes here', 'a path is not a tag');
+ assert.equal(stripInlineTag('line one\n#AI\nline two', 'AI'), 'line one\n\nline two', 'the line break survives so structure is intact');
+ assert.equal(stripInlineTag('untouched', 'AI'), 'untouched');
+});
+test('readFileTags answers from the metadata cache without reading the file', async () => {
+ const api = load(); const plugin = new api.PluginClass();
+ let reads = 0;
+ plugin.app = {
+  vault: { read: async () => { reads++; return '---\ntags:\n  - Disk\n---\n#Inline\n'; } },
+  metadataCache: { getFileCache: () => ({ tags: ['#Cached', '#Other'] }) },
+ };
+ assert.deepEqual([...await plugin.readFileTags({ path: 'note.md' })], ['Cached', 'Other']);
+ assert.equal(reads, 0, 'the cache already knows the answer');
+ const uncached = new api.PluginClass();
+ uncached.app = { vault: { read: async () => { reads++; return '---\ntags:\n  - Disk\n---\n#Inline\n'; } }, metadataCache: { getFileCache: () => null } };
+ assert.deepEqual([...await uncached.readFileTags({ path: 'note.md' })], ['Disk', 'Inline'], 'a note the cache has not parsed falls back to the file');
+ assert.equal(reads, 1);
+});
+test('renaming a tag writes each affected note once instead of removing then adding', async () => {
+ const api = load(); const plugin = new api.PluginClass();
+ const files = { 'note.md': '---\ntags:\n  - AI\n---\nBody with #AI inline.\n' };
+ let transactions = 0;
+ const inner = vaultWith(files).app;
+ plugin.settings = { tags: [tag('AI')], language: 'en', apiKeys: { typesafe: [], openrouter: [] }, models: [], activeModelId: 'typesafe', provider: 'typesafe', confidenceThreshold: .7 };
+ plugin.saveSettings = async () => {};
+ plugin.app = {
+  vault: { getMarkdownFiles: () => [{ path: 'note.md' }], read: inner.vault.read, modify: inner.vault.modify },
+  metadataCache: { getFileCache: () => ({ tags: ['#AI'] }) },
+  fileManager: { processFrontMatter: async (file, fn) => { transactions++; return inner.fileManager.processFrontMatter(file, fn); } },
+ };
+ const result = await plugin.renameTag('AI', 'ML');
+ assert.equal(result.notes, 1);
+ assert.equal(transactions, 1, 'the rename is one transaction, not a removal plus an addition');
+ assert.equal(files['note.md'], '---\ntags:\n  - ML\n---\nBody with inline.\n');
+});
+
+test('probing a pool overlaps requests instead of waiting for each round trip', async () => {
+ const api = load(async () => { await new Promise(resolve => setTimeout(resolve, 20)); return { status: 200, json: { model: 'served', answers: { q_detect: { type: 'choice', choice: 'match', confidence: .9 } } } }; });
+ const pool = new api.KeyPool(['k1', 'k2', 'k3', 'k4']);
+ const started = Date.now();
+ const served = await api.probeKeys(profile, pool);
+ assert.equal(served, 'served');
+ assert.equal(pool.summary().healthy, 4);
+ assert.ok(Date.now() - started < 70, 'four probes at 20ms each overlap rather than queueing');
+});
+test('one client reuses the serialised questions across notes', async () => {
+ const bodies = [];
+ const both = { answers: { q_AI: { type: 'choice', choice: 'match', confidence: .9 }, q_ML: { type: 'choice', choice: 'other', confidence: .2 } } };
+ const api = load(async options => { bodies.push(options.body); return { status: 200, json: both }; });
+ const modelClient = client(api);
+ const rules = [tag('AI'), tag('ML')];
+ await modelClient.evaluateNote({ title: 'one' }, rules);
+ await modelClient.evaluateNote({ title: 'two' }, rules);
+ const questions = bodies.map(body => /"questions":(.*)\}$/.exec(body)[1]);
+ assert.equal(questions[0], questions[1], 'identical rules serialise once');
+ assert.match(bodies[0], /^\{"model":"test-model","state":/);
+ await modelClient.evaluateNote({ title: 'three' }, [tag('AI')]);
+ assert.notEqual(/\"questions\":(.*)\}$/.exec(bodies[2])[1], questions[0], 'a changed rule set is rebuilt');
+});
+test('a profile without a model ID sends a body that is still valid JSON', async () => {
+ let body;
+ const api = load(async options => { body = options.body; return { status: 200, json: answer() }; });
+ await new api.ModelClient({ ...profile, model: '' }, new api.KeyPool(['k'])).evaluateNote({ title: 'x' }, [tag()]);
+ assert.doesNotThrow(() => JSON.parse(body));
+ assert.equal(JSON.parse(body).model, undefined);
 });

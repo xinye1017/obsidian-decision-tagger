@@ -16,6 +16,7 @@ An intelligent Obsidian tagging plugin powered by System-1 decision models (e.g.
   - **Target specific folders or the entire vault**: Easily classify your entire vault or narrow down to specific directories (e.g. `Inbox/`, `Projects/`, or `Readings/`).
   - **Interactive folder picker with note counts**: Inspect real-time note counts for each directory level to accurately plan and scope your batch runs.
   - Recursively processes subdirectories while safely respecting note boundaries and non-markdown files.
+  - **Append or overwrite mode**: overwrite writes each note to this round's result, so a library tag that misses the threshold is removed and the note ends up carrying only what was confirmed; append only ever adds.
 
 - **Multi-Key Parallel Classification Acceleration**
   - Configure multiple API keys for your provider; the batch runner automatically spins up concurrent workers (up to 8 parallel streams) to dramatically cut down scan time.
@@ -25,7 +26,7 @@ An intelligent Obsidian tagging plugin powered by System-1 decision models (e.g.
 - **Real-time Batch Progress & Observability**
   - Displays real-time progress bar, percentage, elapsed time, and ETA.
   - When running in parallel, inspects currently active notes in flight and displays concurrency level in the header.
-  - Keeps a scrolling log of the 100 most recent actions (added tags, unchanged notes, and failures).
+  - Keeps a scrolling log of the 100 most recent actions (added tags, removed tags, unchanged notes, and failures).
   - Clean cancel/stop: Aborts instantly without corrupting notes or leaving partial tags.
 
 - **Interactive Single Note Suggestions**
