@@ -3,13 +3,14 @@ import { NoteEvaluationResult, TagDefinition } from "./jevClient";
 import { ModelClient, ModelError, migrateModels, isEligible, ModelProfile, PROVIDERS } from "./modelClient";
 import { KeyPool, sameKeys } from "./keyPool";
 import { hasFrontmatter, splitFrontmatter, withEmptyFrontmatter } from "./frontmatter";
-import { inlineTags, parseFrontmatterTags, stripInlineTag, TagPlan, tagKey } from "./tags";
+import { inlineTags, parseFrontmatterTags, stripInlineTag, stripInlineTags, TagPlan, tagKey } from "./tags";
 import { DEFAULT_SETTINGS, JevTaggerSettings, JevTaggerSettingTab } from "./settings";
 import { TagSuggestModal } from "./tagSuggestModal";
 import { BatchTagModal } from "./batchTagModal";
 import { TagModal } from "./tagModal";
 import { t, TranslationKey } from "./i18n";
 import { promptDefaults, renamedDefaultPrompts, translateDefaultPrompts } from "./tagPrompts";
+import { TagIndex } from "./tagIndex";
 
 const LEGACY_DEFAULT_TAG_RULES = [
 	{
@@ -52,6 +53,7 @@ export default class JevTaggerPlugin extends Plugin {
 	keyPool = new KeyPool();
 	private controllers = new Set<AbortController>();
 	private batchModal?: BatchTagModal;
+	private tagIndex?: TagIndex;
 
 	private tr(key: TranslationKey, params?: Record<string, string | number>): string {
 		return t(this.settings.language, key, params);
@@ -147,16 +149,29 @@ export default class JevTaggerPlugin extends Plugin {
 
 		// Add Settings Tab
 		this.addSettingTab(new JevTaggerSettingTab(this.app, this));
+		this.tagIndex = new TagIndex(
+			() => this.app.vault.getMarkdownFiles(),
+			file => this.app.metadataCache?.getFileCache?.(file) ?? null,
+		);
+		this.registerEvent(this.app.metadataCache.on("changed", () => this.tagIndex?.changed()));
+		this.registerEvent(this.app.metadataCache.on("deleted", () => this.tagIndex?.changed()));
+		this.registerEvent(this.app.vault.on("rename", () => {
+			this.tagIndex?.changed();
+		}));
 	}
 
 	onunload() {
 		this.controllers.forEach(controller => controller.abort());
+		this.batchModal?.dispose();
 	}
 
 	/** Reopens the same panel so a background scan keeps its progress and results. */
 	public openBatchPanel(): void {
 		if (this.batchModal?.isOpenPanel()) return;
-		if (!this.batchModal) this.batchModal = new BatchTagModal(this.app, this);
+		if (!this.batchModal) {
+			this.batchModal = new BatchTagModal(this.app, this);
+			this.batchModal.registerCountInvalidation();
+		}
 		this.batchModal.open();
 	}
 
@@ -289,32 +304,29 @@ export default class JevTaggerPlugin extends Plugin {
 		// Obsidian's own rule: only a block that opens at byte 0 is frontmatter.
 		// A looser match would swallow body content up to the next `---`, such as
 		// a horizontal rule, in notes that have no frontmatter at all.
-		let text = splitFrontmatter(await this.app.vault.read(file)).body.trim();
-		// Strip inline tags like #tag
-		text = text.replace(/(^|\s)#[^\s#]+/g, "$1").trim();
+		const text = splitFrontmatter(await this.app.vault.cachedRead(file)).body.trim();
+		const windowSize = 8192;
+		const prefix = text.slice(0, windowSize);
+		const suffix = text.length > windowSize ? text.slice(-windowSize) : prefix;
+		const clean = (value: string) => value.replace(/(^|\s)#[^\s#]+/g, "$1");
 
 		const title = file.basename;
-		const introduction = text.slice(0, 450);
-
 		// Extract top headings
 		const headings: string[] = [];
-		const headingMatches = text.match(/^#{1,4}\s+(.+)$/gm);
-		if (headingMatches) {
-			for (const h of headingMatches.slice(0, 8)) {
-				headings.push(h.replace(/^#{1,4}\s+/, "").trim());
-			}
+		const headingPattern = /^#{1,4}[ \t]+([^\r\n]+)/gm;
+		let headingMatch: RegExpExecArray | null;
+		while (headings.length < 8 && (headingMatch = headingPattern.exec(text))) {
+			headings.push(clean(headingMatch[1]).trim());
 		}
 
 		// Representative excerpt
 		let excerpt = "";
-		if (text.length > 700) {
-			excerpt = text.slice(-260);
-		}
+		if (text.length > 700) excerpt = clean(suffix).slice(-260);
 
 		const state: Record<string, unknown> = {
 			title: title,
 			headings: headings,
-			content_start: introduction,
+			content_start: clean(prefix).slice(0, 450),
 			content_excerpt: excerpt,
 		};
 
@@ -330,9 +342,9 @@ export default class JevTaggerPlugin extends Plugin {
 	/**
 	 * Calls Jev to evaluate the note against enabled tags
 	 */
-	public async evaluateFile(file: TFile, session = this.createEvaluationSession(), signal?: AbortSignal, onStage?: (stage: "reading" | "evaluating") => void): Promise<NoteEvaluationResult[]> {
+	public async evaluateFile(file: TFile, session = this.createEvaluationSession(), signal?: AbortSignal, onStage?: (stage: "reading" | "evaluating") => void, preparedState?: Record<string, unknown>): Promise<NoteEvaluationResult[]> {
 		onStage?.("reading");
-		const state = await this.buildNoteState(file);
+		const state = preparedState ?? await this.buildNoteState(file);
 		onStage?.("evaluating");
 		return await session.client.evaluateNote(state, session.tags, signal);
 	}
@@ -450,14 +462,14 @@ export default class JevTaggerPlugin extends Plugin {
 		const { frontmatter, body } = splitFrontmatter(content);
 
 		// 1. Inline tags in the body, which never touches the frontmatter block.
-		let nextBody = body;
-		for (const tag of removals) nextBody = stripInlineTag(nextBody, tag);
+		const nextBody = stripInlineTags(body, removals);
 		if (nextBody !== body) {
 			// Only the body changes here, so a note without a block must not gain
 			// an empty one: that would be a visible edit nobody asked for.
 			const next = frontmatter + nextBody;
 			if (next !== content) {
 				await this.app.vault.modify(file, next);
+				this.tagIndex?.changed();
 				for (const tag of removals) removed.push(tag);
 			}
 		}
@@ -474,6 +486,7 @@ export default class JevTaggerPlugin extends Plugin {
 				for (const tag of written.added) if (!added.includes(tag)) added.push(tag);
 				for (const tag of written.removed) if (!removed.includes(tag)) removed.push(tag);
 			});
+			this.tagIndex?.changed();
 		}
 
 		return { added, removed, modified: added.length > 0 || removed.length > 0 };
@@ -538,32 +551,22 @@ export default class JevTaggerPlugin extends Plugin {
 	 * never reported: guessing would add the tag to notes that never had it.
 	 */
 	public notesWithTag(tag: string): TFile[] {
-		const key = tagKey(tag);
-		return this.app.vault.getMarkdownFiles().filter(file => {
-			const cache = this.app.metadataCache?.getFileCache ? this.app.metadataCache.getFileCache(file) : null;
-			if (!cache) return false;
-			const tags = getAllTags(cache) || [];
-			return tags.some(found => tagKey(String(found)) === key);
-		});
+		return this.getTagIndex().notesWithTag(tag);
 	}
 
 	/** Counts how many markdown notes in the vault carry each tag (deduplicated per note). */
 	public countNotesByTag(): Map<string, number> {
-		const counts = new Map<string, number>();
-		const files = this.app.vault.getMarkdownFiles ? this.app.vault.getMarkdownFiles() : [];
-		for (const file of files) {
-			const cache = this.app.metadataCache?.getFileCache ? this.app.metadataCache.getFileCache(file) : null;
-			if (!cache) continue;
-			const tags = getAllTags(cache) || [];
-			const seenInFile = new Set<string>();
-			for (const found of tags) {
-				const key = tagKey(String(found));
-				if (!key || seenInFile.has(key)) continue;
-				seenInFile.add(key);
-				counts.set(key, (counts.get(key) ?? 0) + 1);
-			}
+		return this.getTagIndex().countNotesByTag();
+	}
+
+	private getTagIndex(): TagIndex {
+		if (!this.tagIndex) {
+			this.tagIndex = new TagIndex(
+				() => this.app.vault.getMarkdownFiles(),
+				file => this.app.metadataCache?.getFileCache?.(file) ?? null,
+			);
 		}
-		return counts;
+		return this.tagIndex;
 	}
 
 	/**

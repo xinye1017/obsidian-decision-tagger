@@ -91,10 +91,16 @@ export function inlineTags(body: string): string[] {
  * only when it is a line break, which keeps list and heading structure intact.
  */
 export function stripInlineTag(body: string, tag: string): string {
-	const cleanTag = normalizeTagName(tag);
-	if (!cleanTag) return body;
-	const escaped = cleanTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	const pattern = new RegExp(`(^|\\s)#${escaped}(?=[\\s,，.。!！?？:：;；"'\`\\]\\)\\>\\<]|$)(?!\\/)`, "gi");
+	return stripInlineTags(body, [tag]);
+}
+
+/** Removes every requested inline tag in one pass instead of rescanning the body per tag. */
+export function stripInlineTags(body: string, tags: string[]): string {
+	const names = [...new Set(tags.map(normalizeTagName).filter(Boolean))]
+		.sort((a, b) => b.length - a.length)
+		.map(tag => tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+	if (!names.length) return body;
+	const pattern = new RegExp(`(^|\\s)#(?:${names.join("|")})(?=[\\s,，.。!！?？:：;；"'\`\\]\\)\\>\\<]|$)(?!\\/)`, "gi");
 	return body.replace(pattern, (_match: string, prefix: string): string => {
 		const lead = String(prefix || "");
 		return lead.includes("\n") ? lead : "";

@@ -1,4 +1,4 @@
-import { App, Modal, Notice, TFile } from "obsidian";
+import { App, Modal, Notice, TFile, type EventRef } from "obsidian";
 import type JevTaggerPlugin from "./main";
 import { t, TranslationKey } from "./i18n";
 import { isEligible, ModelError, validateProfile } from "./modelClient";
@@ -22,8 +22,9 @@ export function countNotesByFolder(paths: string[]): Map<string, number> {
 	for (const path of paths) {
 		if (!isScannablePath(path)) continue;
 		const segments = path.split("/");
-		for (let depth = segments.length - 1; depth > 0; depth--) {
-			const folder = segments.slice(0, depth).join("/");
+		let folder = "";
+		for (let depth = 0; depth < segments.length - 1; depth++) {
+			folder = depth ? `${folder}/${segments[depth]}` : segments[depth];
 			counts.set(folder, (counts.get(folder) ?? 0) + 1);
 		}
 	}
@@ -34,6 +35,12 @@ interface BatchScanEntry {
 	file: TFile;
 	plan: TagPlan;
 	probabilities: Map<string, number>;
+}
+
+interface PreparedNote {
+	file: TFile;
+	state?: Record<string, unknown>;
+	error?: unknown;
 }
 
 export class BatchTagModal extends Modal {
@@ -74,8 +81,11 @@ export class BatchTagModal extends Modal {
 	private resultsSection: HTMLElement;
 	private logDetails: HTMLDetailsElement;
 	private counts = new Map<string, number>();
+	private countsStale = true;
 	private refreshQueued = false;
 	constructor(app: App, private plugin: JevTaggerPlugin) { super(app); }
+	private invalidateCounts = () => { this.countsStale = true; };
+	private countEvents: EventRef[] = [];
 	private tr(key: TranslationKey, params?: Record<string, string | number>) { return t(this.plugin.settings.language, key, params); }
 	private files(): TFile[] { return this.app.vault.getMarkdownFiles().filter(file => inBatchScope(file.path, this.folder)); }
 	private countIn = (path: string): number => (path ? this.counts.get(path) ?? 0 : this.files().length);
@@ -85,13 +95,14 @@ export class BatchTagModal extends Modal {
 	onOpen() {
 		this.closed = false;
 		this.isOpen = true;
+		this.countsStale = true;
 		this.modalEl.addClass("jev-modal-shell");
 		this.contentEl.addClass("jev-batch-modal");
 		const header = this.contentEl.createDiv({ cls: "jev-tagger-header jev-batch-header" });
 		header.createEl("h2", { text: this.tr("batch.title") });
 		this.thresholdLabel = header.createDiv({ cls: "jev-model-label" });
 		this.updateThresholdLabel();
-		this.counts = countNotesByFolder(this.app.vault.getMarkdownFiles().map(file => file.path));
+		this.refreshFolderCounts();
 		this.picker = new ScopePicker(
 			this.app,
 			this.contentEl,
@@ -248,7 +259,7 @@ export class BatchTagModal extends Modal {
 
 	/** Returns the panel to its pre-scan state; a scan or apply starts from here. */
 	private ready() {
-		this.counts = countNotesByFolder(this.app.vault.getMarkdownFiles().map(file => file.path));
+		this.refreshFolderCounts();
 		this.total = this.files().length;
 		this.processed = this.modified = this.added = this.removed = this.failed = this.unchanged = 0;
 		this.scanned = [];
@@ -277,6 +288,12 @@ export class BatchTagModal extends Modal {
 		this.stop.setText(this.tr("batch.close"));
 		this.stop.disabled = false;
 		this.picker.setDisabled(false);
+	}
+
+	private refreshFolderCounts() {
+		if (!this.countsStale) return;
+		this.counts = countNotesByFolder(this.app.vault.getMarkdownFiles().map(file => file.path));
+		this.countsStale = false;
 	}
 
 	private showScannedResults() {
@@ -353,6 +370,15 @@ export class BatchTagModal extends Modal {
 		const paint = () => { this.refreshQueued = false; this.refresh(); };
 		if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(paint);
 		else window.setTimeout(paint, 0);
+	}
+
+	registerCountInvalidation() {
+		if (this.countEvents.length) return;
+		this.countEvents = [
+			this.app.vault.on("create", this.invalidateCounts),
+			this.app.vault.on("delete", this.invalidateCounts),
+			this.app.vault.on("rename", this.invalidateCounts),
+		];
 	}
 
 	private cancel() {
@@ -435,10 +461,65 @@ export class BatchTagModal extends Modal {
 			}
 		};
 
+		const prepared: PreparedNote[] = [];
+		const waiters = new Set<() => void>();
+		const pendingTasks = new Set<Promise<void>>();
+		let nextReadIndex = 0;
+		let pendingReads = 0;
+		let readingComplete = false;
+		const notify = () => { for (const wake of [...waiters]) wake(); };
+		const waitFor = (ready: () => boolean) => ready() ? Promise.resolve() : new Promise<void>(resolve => {
+			let settled = false;
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				waiters.delete(wake);
+				resolve();
+			};
+			const onAbort = () => finish();
+			const wake = () => { if (ready()) finish(); };
+			waiters.add(wake);
+			signal.addEventListener("abort", onAbort, { once: true });
+		});
+		const prepareNext = async (): Promise<void> => {
+			if (signal.aborted || readingComplete || nextReadIndex >= files.length) return;
+			const file = files[nextReadIndex++];
+			if (!file) return;
+			pendingReads++;
+			try {
+				const state = await this.plugin.buildNoteState(file);
+				if (signal.aborted) return;
+				prepared.push({ file, state });
+			} catch (error) {
+				prepared.push({ file, error });
+			} finally {
+				pendingReads--;
+			}
+			notify();
+		};
+		const schedulePrefetch = () => {
+			if (signal.aborted || readingComplete) return;
+			while (prepared.length + pendingReads < concurrency * 2 && nextReadIndex < files.length) {
+				const task = prepareNext();
+				pendingTasks.add(task);
+				void task.finally(() => pendingTasks.delete(task));
+			}
+			if (nextReadIndex >= files.length && pendingReads === 0) {
+				readingComplete = true;
+				notify();
+			}
+		};
+
 		const runWorker = async () => {
-			while (nextIndex < files.length && !signal.aborted) {
-				const file = files[nextIndex++];
-				if (!file || signal.aborted) break;
+			while (!signal.aborted) {
+				await waitFor(() => signal.aborted || prepared.length > 0 || readingComplete);
+				if (signal.aborted || (!prepared.length && readingComplete)) break;
+				const item = prepared.shift();
+				if (!item) continue;
+				notify();
+				schedulePrefetch();
+				const { file } = item;
 
 				activeFiles.add(file.path);
 				updateActiveFilesDisplay();
@@ -446,7 +527,8 @@ export class BatchTagModal extends Modal {
 				let topScore: number | null = null;
 				let finished = false;
 				try {
-					const results = await this.plugin.evaluateFile(file, session, signal);
+					if (item.error) throw item.error;
+					const results = await this.plugin.evaluateFile(file, session, signal, undefined, item.state);
 					if (signal.aborted) break;
 					probabilities = new Map(results.map(result => [tagKey(result.tagName), result.probability]));
 					topScore = results.length ? Math.max(...results.map(result => result.probability)) : null;
@@ -490,8 +572,13 @@ export class BatchTagModal extends Modal {
 		};
 
 		try {
+			schedulePrefetch();
+			signal.addEventListener("abort", notify, { once: true });
 			await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+			while (pendingTasks.size) await Promise.all([...pendingTasks]);
 		} finally {
+			signal.removeEventListener("abort", notify);
+			waiters.clear();
 			if (this.controller) this.plugin.releaseController(this.controller);
 			this.running = this.plugin.batchRunning = false;
 			if (this.closed) {
@@ -638,5 +725,10 @@ export class BatchTagModal extends Modal {
 		else this.controller?.abort();
 		this.picker?.close();
 		this.contentEl.empty();
+	}
+
+	dispose() {
+		for (const event of this.countEvents) this.app.vault.offref(event);
+		this.countEvents = [];
 	}
 }

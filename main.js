@@ -27,7 +27,7 @@ __export(main_exports, {
   default: () => JevTaggerPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian9 = require("obsidian");
+var import_obsidian10 = require("obsidian");
 
 // src/modelClient.ts
 var import_obsidian = require("obsidian");
@@ -616,11 +616,10 @@ function inlineTags(body) {
   }
   return tagList(names);
 }
-function stripInlineTag(body, tag) {
-  const cleanTag = normalizeTagName(tag);
-  if (!cleanTag) return body;
-  const escaped = cleanTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(`(^|\\s)#${escaped}(?=[\\s,\uFF0C.\u3002!\uFF01?\uFF1F:\uFF1A;\uFF1B"'\`\\]\\)\\>\\<]|$)(?!\\/)`, "gi");
+function stripInlineTags(body, tags) {
+  const names = [...new Set(tags.map(normalizeTagName).filter(Boolean))].sort((a, b) => b.length - a.length).map((tag) => tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (!names.length) return body;
+  const pattern = new RegExp(`(^|\\s)#(?:${names.join("|")})(?=[\\s,\uFF0C.\u3002!\uFF01?\uFF1F:\uFF1A;\uFF1B"'\`\\]\\)\\>\\<]|$)(?!\\/)`, "gi");
   return body.replace(pattern, (_match, prefix) => {
     const lead = String(prefix || "");
     return lead.includes("\n") ? lead : "";
@@ -1753,60 +1752,64 @@ sk-...
     const closeMenu = () => {
       if (!isMenuOpen) return;
       isMenuOpen = false;
-      highlightedIndex = -1;
+      highlightedIndex = menuOptions.findIndex((option) => option.id === modelInput.value.trim());
       modelMenu.addClass("is-hidden");
       modelInput.setAttribute("aria-expanded", "false");
       this.menuCleanup?.();
       this.menuCleanup = null;
     };
-    const renderMenuOptions = (filterText) => {
-      modelMenu.empty();
-      const query = filterText.trim().toLowerCase();
-      const options = query ? catalogModels.filter(
-        (item) => item.id.toLowerCase().includes(query) || (item.name ? item.name.toLowerCase().includes(query) : false)
-      ) : catalogModels;
-      const currentVal = modelInput.value.trim();
-      highlightedIndex = -1;
-      options.forEach((item, index) => {
-        const btn = modelMenu.createEl("button", {
-          cls: `jev-model-option${item.id === currentVal ? " is-selected" : ""}`,
-          attr: { type: "button", role: "option", "data-model-id": item.id }
-        });
-        btn.createSpan({ cls: "jev-model-option-id", text: item.id });
-        if (item.id === currentVal && highlightedIndex === -1) {
-          highlightedIndex = index;
-        }
-        btn.addEventListener("mousedown", (e) => {
-          e.preventDefault();
-        });
-        btn.onclick = () => {
+    const ROW_HEIGHT = 28;
+    const OVERSCAN = 3;
+    const menuOptions = [];
+    let menuNodes = [];
+    let menuViewport = modelMenu.createDiv({ cls: "jev-model-menu-viewport" });
+    const renderVisibleOptions = () => {
+      const first = Math.max(0, Math.floor(modelMenu.scrollTop / ROW_HEIGHT) - OVERSCAN);
+      const viewportHeight = Math.min(modelMenu.clientHeight || 240, 240);
+      const end = Math.min(menuOptions.length, Math.ceil((modelMenu.scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN);
+      const fragment = document.createDocumentFragment();
+      menuNodes = [];
+      for (let index = first; index < end; index++) {
+        const option = menuOptions[index];
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `jev-model-option${option.custom ? " jev-model-option-custom" : ""}${option.id === modelInput.value.trim() ? " is-selected" : ""}${index === highlightedIndex ? " is-highlighted" : ""}`;
+        button.setAttribute("role", "option");
+        button.dataset.modelId = option.id;
+        const label = document.createElement("span");
+        label.className = "jev-model-option-id";
+        label.textContent = option.text;
+        button.append(label);
+        button.addEventListener("mousedown", (event) => event.preventDefault());
+        button.onclick = () => {
           closeMenu();
-          void saveModelId(item.id, false);
+          void saveModelId(option.id, option.custom);
         };
-      });
-      const trimmed = filterText.trim();
-      const exactMatch = trimmed && catalogModels.some((item) => item.id.toLowerCase() === trimmed.toLowerCase());
-      if (trimmed && !exactMatch) {
-        const customBtn = modelMenu.createEl("button", {
-          cls: "jev-model-option jev-model-option-custom",
-          attr: { type: "button", role: "option", "data-model-id": trimmed }
-        });
-        customBtn.createSpan({
-          cls: "jev-model-option-id",
-          text: tr("model.customUse", { model: trimmed })
-        });
-        customBtn.addEventListener("mousedown", (e) => {
-          e.preventDefault();
-        });
-        customBtn.onclick = () => {
-          closeMenu();
-          void saveModelId(trimmed, true);
-        };
+        fragment.append(button);
+        menuNodes.push(button);
       }
+      menuViewport.style.height = `${menuOptions.length * ROW_HEIGHT}px`;
+      menuViewport.replaceChildren(fragment);
+    };
+    modelMenu.addEventListener("scroll", renderVisibleOptions, { passive: true });
+    const renderMenuOptions = (filterText) => {
+      menuViewport.remove();
+      menuViewport = modelMenu.createDiv({ cls: "jev-model-menu-viewport" });
+      const query = filterText.trim().toLowerCase();
+      const options = query ? catalogModels.filter((item) => item.id.toLowerCase().includes(query) || (item.name ? item.name.toLowerCase().includes(query) : false)) : catalogModels;
+      menuOptions.length = 0;
+      for (const item of options) menuOptions.push({ id: item.id, text: item.id, custom: false });
+      const trimmed = filterText.trim();
+      if (trimmed && !options.some((item) => item.id.toLowerCase() === trimmed.toLowerCase())) {
+        menuOptions.push({ id: trimmed, text: tr("model.customUse", { model: trimmed }), custom: true });
+      }
+      highlightedIndex = -1;
+      modelMenu.scrollTop = 0;
+      renderVisibleOptions();
     };
     const openMenu = (filterText = "") => {
       renderMenuOptions(filterText);
-      if (!modelMenu.childElementCount) return;
+      if (!menuOptions.length) return;
       isMenuOpen = true;
       modelMenu.removeClass("is-hidden");
       modelInput.setAttribute("aria-expanded", "true");
@@ -1819,14 +1822,12 @@ sk-...
       }
     };
     const moveHighlight = (delta) => {
-      const items = Array.from(modelMenu.querySelectorAll(".jev-model-option"));
-      if (!items.length) return;
-      highlightedIndex = highlightedIndex < 0 ? delta > 0 ? 0 : items.length - 1 : (highlightedIndex + delta + items.length) % items.length;
-      items.forEach((el, idx) => {
-        const active = idx === highlightedIndex;
-        el.toggleClass("is-highlighted", active);
-        if (active) el.scrollIntoView({ block: "nearest" });
-      });
+      if (!menuOptions.length) return;
+      highlightedIndex = highlightedIndex < 0 ? delta > 0 ? 0 : menuOptions.length - 1 : (highlightedIndex + delta + menuOptions.length) % menuOptions.length;
+      const top = highlightedIndex * ROW_HEIGHT;
+      if (top < modelMenu.scrollTop) modelMenu.scrollTop = top;
+      else if (top + ROW_HEIGHT > modelMenu.scrollTop + modelMenu.clientHeight) modelMenu.scrollTop = top + ROW_HEIGHT - modelMenu.clientHeight;
+      renderVisibleOptions();
     };
     chevronBtn.onclick = (event) => {
       event.stopPropagation();
@@ -1860,8 +1861,7 @@ sk-...
         }
       } else if (event.key === "Enter") {
         event.preventDefault();
-        const items = Array.from(modelMenu.querySelectorAll(".jev-model-option"));
-        const chosen = isMenuOpen && highlightedIndex >= 0 ? items[highlightedIndex]?.dataset.modelId : void 0;
+        const chosen = isMenuOpen && highlightedIndex >= 0 ? menuOptions[highlightedIndex]?.id : void 0;
         closeMenu();
         void saveModelId(chosen ?? modelInput.value, true);
       }
@@ -2640,8 +2640,9 @@ function countNotesByFolder(paths) {
   for (const path of paths) {
     if (!isScannablePath(path)) continue;
     const segments = path.split("/");
-    for (let depth = segments.length - 1; depth > 0; depth--) {
-      const folder = segments.slice(0, depth).join("/");
+    let folder = "";
+    for (let depth = 0; depth < segments.length - 1; depth++) {
+      folder = depth ? `${folder}/${segments[depth]}` : segments[depth];
       counts.set(folder, (counts.get(folder) ?? 0) + 1);
     }
   }
@@ -2673,7 +2674,12 @@ var BatchTagModal = class extends import_obsidian8.Modal {
     this.selectionInitialized = false;
     this.metricLabels = [];
     this.counts = /* @__PURE__ */ new Map();
+    this.countsStale = true;
     this.refreshQueued = false;
+    this.invalidateCounts = () => {
+      this.countsStale = true;
+    };
+    this.countEvents = [];
     this.countIn = (path) => path ? this.counts.get(path) ?? 0 : this.files().length;
   }
   tr(key, params) {
@@ -2691,13 +2697,14 @@ var BatchTagModal = class extends import_obsidian8.Modal {
   onOpen() {
     this.closed = false;
     this.isOpen = true;
+    this.countsStale = true;
     this.modalEl.addClass("jev-modal-shell");
     this.contentEl.addClass("jev-batch-modal");
     const header = this.contentEl.createDiv({ cls: "jev-tagger-header jev-batch-header" });
     header.createEl("h2", { text: this.tr("batch.title") });
     this.thresholdLabel = header.createDiv({ cls: "jev-model-label" });
     this.updateThresholdLabel();
-    this.counts = countNotesByFolder(this.app.vault.getMarkdownFiles().map((file) => file.path));
+    this.refreshFolderCounts();
     this.picker = new ScopePicker(
       this.app,
       this.contentEl,
@@ -2844,7 +2851,7 @@ var BatchTagModal = class extends import_obsidian8.Modal {
   }
   /** Returns the panel to its pre-scan state; a scan or apply starts from here. */
   ready() {
-    this.counts = countNotesByFolder(this.app.vault.getMarkdownFiles().map((file) => file.path));
+    this.refreshFolderCounts();
     this.total = this.files().length;
     this.processed = this.modified = this.added = this.removed = this.failed = this.unchanged = 0;
     this.scanned = [];
@@ -2873,6 +2880,11 @@ var BatchTagModal = class extends import_obsidian8.Modal {
     this.stop.setText(this.tr("batch.close"));
     this.stop.disabled = false;
     this.picker.setDisabled(false);
+  }
+  refreshFolderCounts() {
+    if (!this.countsStale) return;
+    this.counts = countNotesByFolder(this.app.vault.getMarkdownFiles().map((file) => file.path));
+    this.countsStale = false;
   }
   showScannedResults() {
     this.picker.setPath(this.folder);
@@ -2946,6 +2958,14 @@ var BatchTagModal = class extends import_obsidian8.Modal {
     };
     if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(paint);
     else window.setTimeout(paint, 0);
+  }
+  registerCountInvalidation() {
+    if (this.countEvents.length) return;
+    this.countEvents = [
+      this.app.vault.on("create", this.invalidateCounts),
+      this.app.vault.on("delete", this.invalidateCounts),
+      this.app.vault.on("rename", this.invalidateCounts)
+    ];
   }
   cancel() {
     this.controller?.abort();
@@ -3025,17 +3045,76 @@ var BatchTagModal = class extends import_obsidian8.Modal {
         this.progress.status.setText(this.tr("progress.evaluating"));
       }
     };
+    const prepared = [];
+    const waiters = /* @__PURE__ */ new Set();
+    const pendingTasks = /* @__PURE__ */ new Set();
+    let nextReadIndex = 0;
+    let pendingReads = 0;
+    let readingComplete = false;
+    const notify = () => {
+      for (const wake of [...waiters]) wake();
+    };
+    const waitFor = (ready) => ready() ? Promise.resolve() : new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        waiters.delete(wake);
+        resolve();
+      };
+      const onAbort = () => finish();
+      const wake = () => {
+        if (ready()) finish();
+      };
+      waiters.add(wake);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const prepareNext = async () => {
+      if (signal.aborted || readingComplete || nextReadIndex >= files.length) return;
+      const file = files[nextReadIndex++];
+      if (!file) return;
+      pendingReads++;
+      try {
+        const state = await this.plugin.buildNoteState(file);
+        if (signal.aborted) return;
+        prepared.push({ file, state });
+      } catch (error) {
+        prepared.push({ file, error });
+      } finally {
+        pendingReads--;
+      }
+      notify();
+    };
+    const schedulePrefetch = () => {
+      if (signal.aborted || readingComplete) return;
+      while (prepared.length + pendingReads < concurrency * 2 && nextReadIndex < files.length) {
+        const task = prepareNext();
+        pendingTasks.add(task);
+        void task.finally(() => pendingTasks.delete(task));
+      }
+      if (nextReadIndex >= files.length && pendingReads === 0) {
+        readingComplete = true;
+        notify();
+      }
+    };
     const runWorker = async () => {
-      while (nextIndex < files.length && !signal.aborted) {
-        const file = files[nextIndex++];
-        if (!file || signal.aborted) break;
+      while (!signal.aborted) {
+        await waitFor(() => signal.aborted || prepared.length > 0 || readingComplete);
+        if (signal.aborted || !prepared.length && readingComplete) break;
+        const item = prepared.shift();
+        if (!item) continue;
+        notify();
+        schedulePrefetch();
+        const { file } = item;
         activeFiles.add(file.path);
         updateActiveFilesDisplay();
         let probabilities = /* @__PURE__ */ new Map();
         let topScore = null;
         let finished = false;
         try {
-          const results = await this.plugin.evaluateFile(file, session, signal);
+          if (item.error) throw item.error;
+          const results = await this.plugin.evaluateFile(file, session, signal, void 0, item.state);
           if (signal.aborted) break;
           probabilities = new Map(results.map((result) => [tagKey(result.tagName), result.probability]));
           topScore = results.length ? Math.max(...results.map((result) => result.probability)) : null;
@@ -3076,8 +3155,13 @@ var BatchTagModal = class extends import_obsidian8.Modal {
       }
     };
     try {
+      schedulePrefetch();
+      signal.addEventListener("abort", notify, { once: true });
       await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+      while (pendingTasks.size) await Promise.all([...pendingTasks]);
     } finally {
+      signal.removeEventListener("abort", notify);
+      waiters.clear();
       if (this.controller) this.plugin.releaseController(this.controller);
       this.running = this.plugin.batchRunning = false;
       if (this.closed) {
@@ -3219,6 +3303,58 @@ var BatchTagModal = class extends import_obsidian8.Modal {
     this.picker?.close();
     this.contentEl.empty();
   }
+  dispose() {
+    for (const event of this.countEvents) this.app.vault.offref(event);
+    this.countEvents = [];
+  }
+};
+
+// src/tagIndex.ts
+var import_obsidian9 = require("obsidian");
+var TagIndex = class {
+  constructor(files, cache) {
+    this.files = files;
+    this.cache = cache;
+    this.counts = null;
+    this.notes = /* @__PURE__ */ new Map();
+  }
+  changed() {
+    this.invalidate();
+  }
+  invalidate() {
+    this.counts = null;
+    this.notes.clear();
+  }
+  notesWithTag(tag) {
+    const key = tagKey(tag);
+    const cached = this.notes.get(key);
+    if (cached) return [...cached];
+    const matches = [];
+    for (const file of this.files()) {
+      const cache = this.cache(file);
+      if (!cache) continue;
+      if (((0, import_obsidian9.getAllTags)(cache) || []).some((found) => tagKey(String(found)) === key)) matches.push(file);
+    }
+    this.notes.set(key, matches);
+    return [...matches];
+  }
+  countNotesByTag() {
+    if (this.counts) return new Map(this.counts);
+    const counts = /* @__PURE__ */ new Map();
+    for (const file of this.files()) {
+      const cache = this.cache(file);
+      if (!cache) continue;
+      const seen = /* @__PURE__ */ new Set();
+      for (const found of (0, import_obsidian9.getAllTags)(cache) || []) {
+        const key = tagKey(String(found));
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    }
+    this.counts = counts;
+    return new Map(counts);
+  }
 };
 
 // src/main.ts
@@ -3248,7 +3384,7 @@ var LEGACY_DEFAULT_TAG_RULES = [
     otherCriteria: "General software development, database administration, UI styling, or personal notes."
   }
 ];
-var JevTaggerPlugin = class extends import_obsidian9.Plugin {
+var JevTaggerPlugin = class extends import_obsidian10.Plugin {
   constructor() {
     super(...arguments);
     this.batchRunning = false;
@@ -3266,7 +3402,7 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
       if (activeFile) {
         new TagSuggestModal(this.app, this, activeFile).open();
       } else {
-        new import_obsidian9.Notice(this.tr("notice.noActiveFile"));
+        new import_obsidian10.Notice(this.tr("notice.noActiveFile"));
       }
     });
     this.addCommand({
@@ -3320,7 +3456,7 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
     });
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, file) => {
-        if (file instanceof import_obsidian9.TFile && file.extension === "md") {
+        if (file instanceof import_obsidian10.TFile && file.extension === "md") {
           menu.addItem((item) => {
             item.setTitle(this.tr("menu.suggestTags")).setIcon("tags").onClick(() => {
               new TagSuggestModal(this.app, this, file).open();
@@ -3330,14 +3466,27 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
       })
     );
     this.addSettingTab(new JevTaggerSettingTab(this.app, this));
+    this.tagIndex = new TagIndex(
+      () => this.app.vault.getMarkdownFiles(),
+      (file) => this.app.metadataCache?.getFileCache?.(file) ?? null
+    );
+    this.registerEvent(this.app.metadataCache.on("changed", () => this.tagIndex?.changed()));
+    this.registerEvent(this.app.metadataCache.on("deleted", () => this.tagIndex?.changed()));
+    this.registerEvent(this.app.vault.on("rename", () => {
+      this.tagIndex?.changed();
+    }));
   }
   onunload() {
     this.controllers.forEach((controller) => controller.abort());
+    this.batchModal?.dispose();
   }
   /** Reopens the same panel so a background scan keeps its progress and results. */
   openBatchPanel() {
     if (this.batchModal?.isOpenPanel()) return;
-    if (!this.batchModal) this.batchModal = new BatchTagModal(this.app, this);
+    if (!this.batchModal) {
+      this.batchModal = new BatchTagModal(this.app, this);
+      this.batchModal.registerCountInvalidation();
+    }
     this.batchModal.open();
   }
   syncActiveModel() {
@@ -3447,25 +3596,24 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
    * Extracts clean state for Jev System-1 model evaluation
    */
   async buildNoteState(file) {
-    let text = splitFrontmatter(await this.app.vault.read(file)).body.trim();
-    text = text.replace(/(^|\s)#[^\s#]+/g, "$1").trim();
+    const text = splitFrontmatter(await this.app.vault.cachedRead(file)).body.trim();
+    const windowSize = 8192;
+    const prefix = text.slice(0, windowSize);
+    const suffix = text.length > windowSize ? text.slice(-windowSize) : prefix;
+    const clean = (value) => value.replace(/(^|\s)#[^\s#]+/g, "$1");
     const title = file.basename;
-    const introduction = text.slice(0, 450);
     const headings = [];
-    const headingMatches = text.match(/^#{1,4}\s+(.+)$/gm);
-    if (headingMatches) {
-      for (const h of headingMatches.slice(0, 8)) {
-        headings.push(h.replace(/^#{1,4}\s+/, "").trim());
-      }
+    const headingPattern = /^#{1,4}[ \t]+([^\r\n]+)/gm;
+    let headingMatch;
+    while (headings.length < 8 && (headingMatch = headingPattern.exec(text))) {
+      headings.push(clean(headingMatch[1]).trim());
     }
     let excerpt = "";
-    if (text.length > 700) {
-      excerpt = text.slice(-260);
-    }
+    if (text.length > 700) excerpt = clean(suffix).slice(-260);
     const state = {
       title,
       headings,
-      content_start: introduction,
+      content_start: clean(prefix).slice(0, 450),
       content_excerpt: excerpt
     };
     if (text.length < 300) {
@@ -3477,9 +3625,9 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
   /**
    * Calls Jev to evaluate the note against enabled tags
    */
-  async evaluateFile(file, session = this.createEvaluationSession(), signal, onStage) {
+  async evaluateFile(file, session = this.createEvaluationSession(), signal, onStage, preparedState) {
     onStage?.("reading");
-    const state = await this.buildNoteState(file);
+    const state = preparedState ?? await this.buildNoteState(file);
     onStage?.("evaluating");
     return await session.client.evaluateNote(state, session.tags, signal);
   }
@@ -3487,14 +3635,14 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
    * Auto applies tags that meet the threshold
    */
   async autoApplyTags(file) {
-    new import_obsidian9.Notice(this.tr("notice.analyzing", { name: file.basename }));
+    new import_obsidian10.Notice(this.tr("notice.analyzing", { name: file.basename }));
     const controller = this.createController();
     try {
       const session = this.createEvaluationSession();
       const results = await this.evaluateFile(file, session, controller.signal);
       const eligible = results.filter((r) => isEligible(r, session.threshold));
       if (eligible.length === 0) {
-        new import_obsidian9.Notice(
+        new import_obsidian10.Notice(
           this.tr("notice.noEligibleTags", {
             threshold: Math.round(this.settings.confidenceThreshold * 100)
           })
@@ -3508,12 +3656,12 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
         if (added) addedCount++;
       }
       if (addedCount > 0) {
-        new import_obsidian9.Notice(this.tr("notice.autoApplySuccess", { count: addedCount }));
+        new import_obsidian10.Notice(this.tr("notice.autoApplySuccess", { count: addedCount }));
       } else {
-        new import_obsidian9.Notice(this.tr("notice.tagsAlreadyExist"));
+        new import_obsidian10.Notice(this.tr("notice.tagsAlreadyExist"));
       }
     } catch (e) {
-      new import_obsidian9.Notice(this.tr("notice.autoApplyFailed", { error: this.errorText(e) }));
+      new import_obsidian10.Notice(this.tr("notice.autoApplyFailed", { error: this.errorText(e) }));
     } finally {
       this.releaseController(controller);
     }
@@ -3555,7 +3703,7 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
   cachedFileTags(file) {
     const cache = this.app.metadataCache?.getFileCache ? this.app.metadataCache.getFileCache(file) : null;
     if (!cache) return null;
-    const tags = (0, import_obsidian9.getAllTags)(cache);
+    const tags = (0, import_obsidian10.getAllTags)(cache);
     if (!tags) return null;
     const seen = /* @__PURE__ */ new Set();
     const names = [];
@@ -3588,12 +3736,12 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
     const removed = [];
     const content = await this.app.vault.read(file);
     const { frontmatter, body } = splitFrontmatter(content);
-    let nextBody = body;
-    for (const tag of removals) nextBody = stripInlineTag(nextBody, tag);
+    const nextBody = stripInlineTags(body, removals);
     if (nextBody !== body) {
       const next = frontmatter + nextBody;
       if (next !== content) {
         await this.app.vault.modify(file, next);
+        this.tagIndex?.changed();
         for (const tag of removals) removed.push(tag);
       }
     }
@@ -3606,6 +3754,7 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
         for (const tag of written.added) if (!added.includes(tag)) added.push(tag);
         for (const tag of written.removed) if (!removed.includes(tag)) removed.push(tag);
       });
+      this.tagIndex?.changed();
     }
     return { added, removed, modified: added.length > 0 || removed.length > 0 };
   }
@@ -3662,31 +3811,20 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
    * never reported: guessing would add the tag to notes that never had it.
    */
   notesWithTag(tag) {
-    const key = tagKey(tag);
-    return this.app.vault.getMarkdownFiles().filter((file) => {
-      const cache = this.app.metadataCache?.getFileCache ? this.app.metadataCache.getFileCache(file) : null;
-      if (!cache) return false;
-      const tags = (0, import_obsidian9.getAllTags)(cache) || [];
-      return tags.some((found) => tagKey(String(found)) === key);
-    });
+    return this.getTagIndex().notesWithTag(tag);
   }
   /** Counts how many markdown notes in the vault carry each tag (deduplicated per note). */
   countNotesByTag() {
-    const counts = /* @__PURE__ */ new Map();
-    const files = this.app.vault.getMarkdownFiles ? this.app.vault.getMarkdownFiles() : [];
-    for (const file of files) {
-      const cache = this.app.metadataCache?.getFileCache ? this.app.metadataCache.getFileCache(file) : null;
-      if (!cache) continue;
-      const tags = (0, import_obsidian9.getAllTags)(cache) || [];
-      const seenInFile = /* @__PURE__ */ new Set();
-      for (const found of tags) {
-        const key = tagKey(String(found));
-        if (!key || seenInFile.has(key)) continue;
-        seenInFile.add(key);
-        counts.set(key, (counts.get(key) ?? 0) + 1);
-      }
+    return this.getTagIndex().countNotesByTag();
+  }
+  getTagIndex() {
+    if (!this.tagIndex) {
+      this.tagIndex = new TagIndex(
+        () => this.app.vault.getMarkdownFiles(),
+        (file) => this.app.metadataCache?.getFileCache?.(file) ?? null
+      );
     }
-    return counts;
+    return this.tagIndex;
   }
   /**
    * Renames a tag and applies it in one go: the library rule and every note
@@ -3732,7 +3870,7 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
     const pending = new Set(files.map((file) => file.path));
     const hasTag = (file) => {
       const data = cache.getFileCache(file);
-      const tags = data ? (0, import_obsidian9.getAllTags)(data) || [] : [];
+      const tags = data ? (0, import_obsidian10.getAllTags)(data) || [] : [];
       return tags.some((found) => tagKey(String(found)) === key);
     };
     await new Promise((resolve) => {
@@ -3783,11 +3921,11 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
     const allTagsMap = {};
     for (const file of this.app.vault.getMarkdownFiles()) {
       const cache = this.app.metadataCache.getFileCache(file);
-      for (const tag of cache ? (0, import_obsidian9.getAllTags)(cache) || [] : []) allTagsMap[tag] = (allTagsMap[tag] || 0) + 1;
+      for (const tag of cache ? (0, import_obsidian10.getAllTags)(cache) || [] : []) allTagsMap[tag] = (allTagsMap[tag] || 0) + 1;
     }
     const tagKeys = Object.keys(allTagsMap);
     if (tagKeys.length === 0) {
-      new import_obsidian9.Notice(this.tr("notice.noVaultTags"));
+      new import_obsidian10.Notice(this.tr("notice.noVaultTags"));
       return { added: 0, total: 0 };
     }
     let addedCount = 0;
@@ -3810,7 +3948,7 @@ var JevTaggerPlugin = class extends import_obsidian9.Plugin {
       }
     }
     await this.saveSettings();
-    new import_obsidian9.Notice(this.tr("notice.vaultTagsSynced", { total: sortedTags.length, added: addedCount }));
+    new import_obsidian10.Notice(this.tr("notice.vaultTagsSynced", { total: sortedTags.length, added: addedCount }));
     return { added: addedCount, total: sortedTags.length };
   }
   /**

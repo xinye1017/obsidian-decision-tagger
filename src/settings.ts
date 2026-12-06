@@ -413,68 +413,68 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		const closeMenu = () => {
 			if (!isMenuOpen) return;
 			isMenuOpen = false;
-			highlightedIndex = -1;
+			highlightedIndex = menuOptions.findIndex(option => option.id === modelInput.value.trim());
 			modelMenu.addClass("is-hidden");
 			modelInput.setAttribute("aria-expanded", "false");
 			this.menuCleanup?.();
 			this.menuCleanup = null;
 		};
 
+		const ROW_HEIGHT = 28;
+		const OVERSCAN = 3;
+		const menuOptions: { id: string; text: string; custom: boolean }[] = [];
+		let menuNodes: HTMLButtonElement[] = [];
+		let menuViewport = modelMenu.createDiv({ cls: "jev-model-menu-viewport" });
+		const renderVisibleOptions = () => {
+			const first = Math.max(0, Math.floor(modelMenu.scrollTop / ROW_HEIGHT) - OVERSCAN);
+			const viewportHeight = Math.min(modelMenu.clientHeight || 240, 240);
+			const end = Math.min(menuOptions.length, Math.ceil((modelMenu.scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN);
+			const fragment = document.createDocumentFragment();
+			menuNodes = [];
+			for (let index = first; index < end; index++) {
+				const option = menuOptions[index];
+				const button = document.createElement("button");
+				button.type = "button";
+				button.className = `jev-model-option${option.custom ? " jev-model-option-custom" : ""}${option.id === modelInput.value.trim() ? " is-selected" : ""}${index === highlightedIndex ? " is-highlighted" : ""}`;
+				button.setAttribute("role", "option");
+				button.dataset.modelId = option.id;
+				const label = document.createElement("span");
+				label.className = "jev-model-option-id";
+				label.textContent = option.text;
+				button.append(label);
+				button.addEventListener("mousedown", event => event.preventDefault());
+				button.onclick = () => {
+					closeMenu();
+					void saveModelId(option.id, option.custom);
+				};
+				fragment.append(button);
+				menuNodes.push(button);
+			}
+			menuViewport.style.height = `${menuOptions.length * ROW_HEIGHT}px`;
+			menuViewport.replaceChildren(fragment);
+		};
+		modelMenu.addEventListener("scroll", renderVisibleOptions, { passive: true });
 		const renderMenuOptions = (filterText: string) => {
-			modelMenu.empty();
+			menuViewport.remove();
+			menuViewport = modelMenu.createDiv({ cls: "jev-model-menu-viewport" });
 			const query = filterText.trim().toLowerCase();
 			const options = query
-				? catalogModels.filter(item =>
-					item.id.toLowerCase().includes(query) ||
-					(item.name ? item.name.toLowerCase().includes(query) : false)
-				)
+				? catalogModels.filter(item => item.id.toLowerCase().includes(query) || (item.name ? item.name.toLowerCase().includes(query) : false))
 				: catalogModels;
-
-			const currentVal = modelInput.value.trim();
-			highlightedIndex = -1;
-
-			options.forEach((item, index) => {
-				const btn = modelMenu.createEl("button", {
-					cls: `jev-model-option${item.id === currentVal ? " is-selected" : ""}`,
-					attr: { type: "button", role: "option", "data-model-id": item.id },
-				});
-				btn.createSpan({ cls: "jev-model-option-id", text: item.id });
-				if (item.id === currentVal && highlightedIndex === -1) {
-					highlightedIndex = index;
-				}
-				btn.addEventListener("mousedown", e => {
-					e.preventDefault();
-				});
-				btn.onclick = () => {
-					closeMenu();
-					void saveModelId(item.id, false);
-				};
-			});
-
+			menuOptions.length = 0;
+			for (const item of options) menuOptions.push({ id: item.id, text: item.id, custom: false });
 			const trimmed = filterText.trim();
-			const exactMatch = trimmed && catalogModels.some(item => item.id.toLowerCase() === trimmed.toLowerCase());
-			if (trimmed && !exactMatch) {
-				const customBtn = modelMenu.createEl("button", {
-					cls: "jev-model-option jev-model-option-custom",
-					attr: { type: "button", role: "option", "data-model-id": trimmed },
-				});
-				customBtn.createSpan({
-					cls: "jev-model-option-id",
-					text: tr("model.customUse", { model: trimmed }),
-				});
-				customBtn.addEventListener("mousedown", e => {
-					e.preventDefault();
-				});
-				customBtn.onclick = () => {
-					closeMenu();
-					void saveModelId(trimmed, true);
-				};
+			if (trimmed && !options.some(item => item.id.toLowerCase() === trimmed.toLowerCase())) {
+				menuOptions.push({ id: trimmed, text: tr("model.customUse", { model: trimmed }), custom: true });
 			}
+			highlightedIndex = -1;
+			modelMenu.scrollTop = 0;
+			renderVisibleOptions();
 		};
 
 		const openMenu = (filterText = "") => {
 			renderMenuOptions(filterText);
-			if (!modelMenu.childElementCount) return;
+			if (!menuOptions.length) return;
 			isMenuOpen = true;
 			modelMenu.removeClass("is-hidden");
 			modelInput.setAttribute("aria-expanded", "true");
@@ -488,16 +488,14 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		};
 
 		const moveHighlight = (delta: number) => {
-			const items = Array.from(modelMenu.querySelectorAll<HTMLButtonElement>(".jev-model-option"));
-			if (!items.length) return;
+			if (!menuOptions.length) return;
 			highlightedIndex = highlightedIndex < 0
-				? (delta > 0 ? 0 : items.length - 1)
-				: (highlightedIndex + delta + items.length) % items.length;
-			items.forEach((el, idx) => {
-				const active = idx === highlightedIndex;
-				el.toggleClass("is-highlighted", active);
-				if (active) el.scrollIntoView({ block: "nearest" });
-			});
+				? (delta > 0 ? 0 : menuOptions.length - 1)
+				: (highlightedIndex + delta + menuOptions.length) % menuOptions.length;
+			const top = highlightedIndex * ROW_HEIGHT;
+			if (top < modelMenu.scrollTop) modelMenu.scrollTop = top;
+			else if (top + ROW_HEIGHT > modelMenu.scrollTop + modelMenu.clientHeight) modelMenu.scrollTop = top + ROW_HEIGHT - modelMenu.clientHeight;
+			renderVisibleOptions();
 		};
 
 		chevronBtn.onclick = event => {
@@ -535,8 +533,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 				}
 			} else if (event.key === "Enter") {
 				event.preventDefault();
-				const items = Array.from(modelMenu.querySelectorAll<HTMLButtonElement>(".jev-model-option"));
-				const chosen = isMenuOpen && highlightedIndex >= 0 ? items[highlightedIndex]?.dataset.modelId : undefined;
+				const chosen = isMenuOpen && highlightedIndex >= 0 ? menuOptions[highlightedIndex]?.id : undefined;
 				closeMenu();
 				void saveModelId(chosen ?? modelInput.value, true);
 			}

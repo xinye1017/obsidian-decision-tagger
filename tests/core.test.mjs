@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { build } from 'esbuild';
 
-const built = await build({ stdin: { contents: `export * from './src/modelClient'; export * from './src/keyPool'; export * from './src/keyProbe'; export * from './src/frontmatter'; export * from './src/tags'; export * from './src/batchTagModal'; export {default as PluginClass} from './src/main';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', external: ['obsidian'], write: false });
+const built = await build({ stdin: { contents: `export * from './src/modelClient'; export * from './src/keyPool'; export * from './src/keyProbe'; export * from './src/frontmatter'; export * from './src/tags'; export * from './src/batchTagModal'; export * from './src/tagIndex'; export {default as PluginClass} from './src/main';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', external: ['obsidian'], write: false });
 const element = () => ({ text: '', setText(value) { this.text = value; }, empty() {}, title: '', disabled: false, addClass() {}, removeClass() {}, toggleClass() {}, removeAttribute() {} });
 function load(request = async () => ({ status: 200, json: {} }), timers = {}) {
  const module = { exports: {} };
- const obsidian = { requestUrl: request, Modal: class { constructor(app) { this.app = app; } }, Plugin: class {}, PluginSettingTab: class {}, Notice: class {}, TFolder: class {}, getAllTags: cache => cache.tags || [] };
+ const obsidian = { requestUrl: request, Modal: class { constructor(app) { this.app = app; } }, Plugin: class {}, PluginSettingTab: class {}, Notice: class {}, TFile: class {}, TFolder: class {}, getAllTags: cache => cache.tags || [] };
  const win = { setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame: (fn) => setTimeout(fn, 0), ...timers };
  win.window = win;
  vm.runInNewContext(built.outputFiles[0].text, { window: win, module, exports: module.exports, require: () => obsidian, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, console, ...timers });
@@ -132,6 +132,7 @@ function batch(api, overrides = {}, paths = ['one.md', 'two.md']) {
  const session = { client: { profile }, tags: [tag()], threshold: .7 };
  const plugin = { activeModel: profile, settings: { language: 'en', confidenceThreshold: .7, tags: [tag()] }, batchRunning: false,
   createEvaluationSession: () => session, createController: () => new AbortController(), releaseController() {},
+  buildNoteState: async file => ({ title: file.basename }),
   evaluateFile: async () => [decision()], readFileTags: async () => [],
   /** What a batch round now writes: one plan per note, one result back. */
   applyTagPlan: async (_file, plan) => ({ added: [...plan.add], removed: [...plan.remove], modified: plan.add.length + plan.remove.length > 0 }),
@@ -155,7 +156,9 @@ test('batch progress advances only after completed processing and counts errors 
 test('stop during evaluation preserves incomplete progress and never writes returned tags', async () => {
  const api = load(); let finish; let writes = 0;
  const { modal, plugin } = batch(api, { evaluateFile: () => new Promise(resolve => { finish = resolve; }), applyTagPlan: async () => { writes++; return { added: ['AI'], removed: [], modified: true }; } });
- const pending = modal.scan(); modal.cancel(); finish([decision()]); await pending;
+ const pending = modal.scan();
+ while (!finish) await new Promise(resolve => setTimeout(resolve, 0));
+ modal.cancel(); finish([decision()]); await pending;
  assert.equal(writes, 0); assert.equal(modal.processed, 0); assert.equal(modal.progress.value, 0); assert.match(modal.progress.status.text, /stopped/i); assert.equal(plugin.batchRunning, false);
 });
 test('scanning writes nothing until the user applies the scanned plans', async () => {
@@ -339,7 +342,7 @@ function vaultWith(files) {
  return {
   files,
   app: {
-   vault: { read: async file => files[file.path] ?? '', modify: async (file, content) => { files[file.path] = content; } },
+    vault: { read: async file => files[file.path] ?? '', cachedRead: async file => files[file.path] ?? '', modify: async (file, content) => { files[file.path] = content; } },
    fileManager: {
     async processFrontMatter(file, fn) {
      const content = files[file.path] ?? '';
@@ -404,7 +407,7 @@ test('a horizontal rule in the body is not mistaken for frontmatter', async () =
 });
 test('note context removes frontmatter and inline tags while preserving headings', async () => {
  const api = load(); const plugin = new api.PluginClass();
- plugin.app = { vault: { read: async () => '---\ntags: [secret]\n---\n# Heading\nContent #oldtag text' } };
+ plugin.app = { vault: { read: async () => '---\ntags: [secret]\n---\n# Heading\nContent #oldtag text', cachedRead: async () => '---\ntags: [secret]\n---\n# Heading\nContent #oldtag text' } };
  const state = await plugin.buildNoteState({ basename: 'Note', parent: { path: 'folder' } });
  assert.equal(state.headings[0], 'Heading'); assert.ok(!state.content_start.includes('oldtag')); assert.ok(!state.content_start.includes('secret'));
 });
@@ -552,6 +555,7 @@ test('removeTagFromVault removes tag from all affected files and updates setting
  plugin.app = {
   vault: {
    getMarkdownFiles: () => [file1, file2],
+   getAbstractFileByPath: path => path === file1.path ? file1 : path === file2.path ? file2 : null,
    read: async (f) => f === file1 ? file1Content : file2Content,
    modify: async (f, updated) => {
     if (f === file1) file1Content = updated;
@@ -662,7 +666,7 @@ const tagsIn = (content) => [
 function tagger(api, files, tags) {
   const plugin = new api.PluginClass();
   const mock = vaultWith(files);
-  plugin.app = { ...mock.app, vault: { ...mock.app.vault, getMarkdownFiles: () => Object.keys(files).map(path => ({ path })) }, metadataCache: { getFileCache: file => ({ tags: tagsIn(files[file.path] ?? '') }) } };
+  plugin.app = { ...mock.app, vault: { ...mock.app.vault, getMarkdownFiles: () => Object.keys(files).map(path => ({ path })), getAbstractFileByPath: path => files[path] === undefined ? null : { path } }, metadataCache: { getFileCache: file => ({ tags: tagsIn(files[file.path] ?? '') }) } };
   plugin.settings = { language: 'en', provider: 'openrouter', models: [], apiKeys: { typesafe: [], openrouter: ['key'] }, tags, confidenceThreshold: 0.7 };
   plugin.saveSettings = async () => {};
   return plugin;
@@ -791,7 +795,7 @@ test('renaming a tag writes each affected note once instead of removing then add
  plugin.settings = { tags: [tag('AI')], language: 'en', apiKeys: { typesafe: [], openrouter: [] }, models: [], activeModelId: 'typesafe', provider: 'typesafe', confidenceThreshold: .7 };
  plugin.saveSettings = async () => {};
  plugin.app = {
-  vault: { getMarkdownFiles: () => [{ path: 'note.md' }], read: inner.vault.read, modify: inner.vault.modify },
+   vault: { getMarkdownFiles: () => [{ path: 'note.md' }], getAbstractFileByPath: path => path === 'note.md' ? { path } : null, read: inner.vault.read, modify: inner.vault.modify },
   metadataCache: { getFileCache: () => ({ tags: ['#AI'] }) },
   fileManager: { processFrontMatter: async (file, fn) => { transactions++; return inner.fileManager.processFrontMatter(file, fn); } },
  };
@@ -809,7 +813,7 @@ test('renaming waits for the metadata cache before the library recounts tags', a
  plugin.settings = { tags: [tag('AI')], language: 'en', apiKeys: { typesafe: [], openrouter: [] }, models: [], activeModelId: 'typesafe', provider: 'typesafe', confidenceThreshold: .7 };
  plugin.saveSettings = async () => {};
  plugin.app = {
-  vault: { getMarkdownFiles: () => [{ path: 'note.md' }], read: inner.vault.read, modify: inner.vault.modify },
+   vault: { getMarkdownFiles: () => [{ path: 'note.md' }], getAbstractFileByPath: path => path === 'note.md' ? { path } : null, read: inner.vault.read, modify: inner.vault.modify },
   metadataCache: {
    getFileCache: () => ({ tags: cachedTags }),
    on: (_name, callback) => { listeners.add(callback); return { callback }; },
@@ -908,4 +912,80 @@ test('countNotesByTag counts unique notes per tag case-insensitively', () => {
  assert.equal(counts.get('ai'), 2);
  assert.equal(counts.get('news'), 1);
  assert.equal(counts.get('missing'), undefined);
+});
+
+test('tag index caches queries and invalidates them when notes change', () => {
+ const api = load();
+ const files = [{ path: 'a.md' }, { path: 'b.md' }];
+ const caches = new Map([['a.md', { tags: ['#AI', '#ai', '#News'] }], ['b.md', { tags: ['#AI'] }]]);
+ let scans = 0;
+ const index = new api.TagIndex(() => { scans++; return files; }, file => caches.get(file.path) || null);
+ assert.equal(index.notesWithTag('ai').length, 2);
+ assert.equal(scans, 1);
+ const scansBeforeChanges = scans;
+ caches.set('a.md', { tags: ['#ML'] });
+ index.changed();
+ assert.deepEqual(plain([...index.countNotesByTag()].sort((a, b) => a[0].localeCompare(b[0]))), [['ai', 1], ['ml', 1]]);
+ assert.deepEqual(plain(index.notesWithTag('ai').map(file => file.path)), ['b.md']);
+ caches.delete('b.md');
+ index.changed();
+ assert.equal(index.notesWithTag('ai').length, 0);
+ const moved = { path: 'moved.md' };
+ caches.delete('a.md');
+ caches.set(moved.path, { tags: ['#ML'] });
+ files[0] = moved;
+ index.changed();
+ assert.deepEqual(plain(index.notesWithTag('ml').map(file => file.path)), ['moved.md']);
+ assert.equal(scans, scansBeforeChanges + 4, 'queries recompute after each metadata change');
+ index.invalidate();
+ caches.set('b.md', { tags: ['#ML'] });
+ assert.equal(index.notesWithTag('ml').length, 2);
+ assert.equal(scans, scansBeforeChanges + 5);
+});
+
+test('multi-tag stripping matches repeated single-tag removal and preserves paths and punctuation', () => {
+ const api = load();
+ const tags = ['AI', 'ML', 'CV', 'AI', 'a.b'];
+ const body = 'a #AI b #Other c\n#ml, #CV. keep #AI/notes\n#a.b! #NotRequested';
+ let expected = body;
+ for (const tag of tags) expected = api.stripInlineTag(expected, tag);
+ assert.equal(api.stripInlineTags(body, tags), expected);
+ assert.match(api.stripInlineTags(body, tags), /#AI\/notes/);
+ assert.match(api.stripInlineTags(body, tags), /#NotRequested/);
+ assert.equal(api.stripInlineTags(body, []), body);
+});
+
+test('long note context preserves the first eight headings while limiting text cleaning to the excerpts', async () => {
+ const api = load(); const plugin = new api.PluginClass(); let reads = 0;
+ const text = `# First\n${'body '.repeat(3000)}\n${Array.from({ length: 10 }, (_, index) => `## Heading ${index}\n#oldtag\n`).join('')}\n${'tail '.repeat(3000)} #tailtag`;
+ plugin.app = { vault: { cachedRead: async () => { reads++; return text; }, read: async () => { throw new Error('classification must use cachedRead'); } } };
+ const state = await plugin.buildNoteState({ basename: 'Long', parent: { path: 'folder' } });
+ assert.equal(state.headings.length, 8);
+ assert.equal(state.headings[0], 'First');
+ assert.equal(state.headings[7], 'Heading 6');
+ assert.ok(!state.content_start.includes('oldtag'));
+ assert.ok(!state.content_excerpt.includes('tailtag'));
+ assert.equal(state.content_start.length, 450);
+ assert.ok(state.content_excerpt.length <= 260);
+ assert.equal(reads, 1);
+});
+
+test('batch prefetch stays bounded and cancellation discards prepared notes', async () => {
+ const api = load();
+ let finishRead;
+ let reads = 0;
+ const resolvers = [];
+ const { modal } = batch(api, { createEvaluationSession: () => ({ client: { profile, pool: new api.KeyPool(['key']) }, tags: [tag()], threshold: .7 }), buildNoteState: async file => { reads++; await new Promise(resolve => { resolvers[reads - 1] = resolve; finishRead = resolve; }); return { title: file.path }; } }, ['a.md', 'b.md', 'c.md', 'd.md']);
+ const pending = modal.scan();
+ await new Promise(resolve => setTimeout(resolve, 10));
+ while (!finishRead) await new Promise(resolve => setTimeout(resolve, 0));
+ assert.equal(reads, 2, 'one-key scans keep at most two prepared or in-flight reads');
+ resolvers[0]();
+ while (reads < 2 && !finishRead) await new Promise(resolve => setTimeout(resolve, 0));
+ assert.equal(reads, 2);
+ modal.cancel();
+ finishRead();
+ await pending;
+ assert.equal(modal.processed, 0);
+ assert.equal(modal.scanned.length, 0);
 });

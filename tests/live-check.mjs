@@ -251,7 +251,7 @@ async function run() {
 	if (!new URL(ENDPOINT).pathname.replace(/\/+$/, '')) assert.equal(resolved, `${ENDPOINT.replace(/\/+$/, '')}/api/alpha/decisions`);
 
 	const plugin = new api.PluginClass();
-	plugin.app = { vault: { read: async (file) => file.content } };
+	plugin.app = { vault: { read: async (file) => file.content, cachedRead: async (file) => file.content } };
 	plugin.settings = {
 		provider: 'typesafe',
 		apiKeys: { typesafe: API_KEY ? [API_KEY] : [], openrouter: [] },
