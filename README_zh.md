@@ -100,7 +100,7 @@ npm run build
 ```sh
 npm install          # 安装依赖
 npm run check        # TypeScript 类型检查
-npm test             # 运行单元测试套件（共 65 项测试）
+npm test             # 运行单元测试套件（共 69 项测试）
 npm run build        # 构建生产包（如配置了本地库路径则同步部署）
 npm run preview      # 启动本地 UI 模拟预览服务（http://127.0.0.1:4178）
 npm run live         # 针对真实决策端点运行集成检查（可选）

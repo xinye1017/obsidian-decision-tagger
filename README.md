@@ -103,7 +103,7 @@ Open **Settings → Decision Tagger**:
 ```sh
 npm install          # Install dependencies
 npm run check        # Run TypeScript type check
-npm test             # Run unit test suite (65 tests)
+npm test             # Run unit test suite (69 tests)
 npm run build        # Build production bundle and deploy to local vault if configured
 npm run preview      # Launch local UI preview server at http://127.0.0.1:4178
 npm run live         # Optional integration check against a live decision endpoint
