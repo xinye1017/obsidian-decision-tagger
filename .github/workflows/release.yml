@@ -44,10 +44,32 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-            gh release upload "${{ github.ref_name }}" main.js manifest.json styles.css --clobber
-            gh release edit "${{ github.ref_name }}" --draft=false --tag "${{ github.ref_name }}" --latest
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.RELEASE_TAG;
+            const md = fs.readFileSync("RELEASE_NOTES.md", "utf8").replace(/\r\n/g, "\n");
+            const lines = md.split("\n");
+            const prefix = "## v" + ver;
+            const start = lines.findIndex((l) => l === prefix || l.startsWith(prefix + "（") || l.startsWith(prefix + " ") || l.startsWith(prefix + "("));
+            if (start >= 0) {
+              let end = lines.findIndex((l, i) => i > start && l.startsWith("## "));
+              if (end < 0) end = lines.length;
+              fs.writeFileSync("/tmp/release-notes.md", lines.slice(start, end).join("\n").trim() + "\n");
+            }
+          '
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" main.js manifest.json styles.css --clobber
+            if [ -s /tmp/release-notes.md ]; then
+              gh release edit "${RELEASE_TAG}" --draft=false --tag "${RELEASE_TAG}" --notes-file /tmp/release-notes.md --latest
+            else
+              gh release edit "${RELEASE_TAG}" --draft=false --tag "${RELEASE_TAG}" --latest
+            fi
           else
-            gh release create "${{ github.ref_name }}" main.js manifest.json styles.css --title "${{ github.ref_name }}" --notes-file RELEASE_NOTES.md --latest
+            if [ -s /tmp/release-notes.md ]; then
+              gh release create "${RELEASE_TAG}" main.js manifest.json styles.css --title "${RELEASE_TAG}" --notes-file /tmp/release-notes.md --latest
+            else
+              gh release create "${RELEASE_TAG}" main.js manifest.json styles.css --title "${RELEASE_TAG}" --generate-notes --latest
+            fi
           fi
