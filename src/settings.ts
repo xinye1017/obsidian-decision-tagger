@@ -819,20 +819,26 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 
 		let badgeEl: HTMLSpanElement | null = null;
 
+		const applyThreshold = (raw: number) => {
+			const clamped = Math.min(0.95, Math.max(0.1, raw));
+			const threshold = Math.round(clamped * 100) / 100;
+			this.plugin.settings.confidenceThreshold = threshold;
+			badgeEl?.setText(`${Math.round(threshold * 100)}%`);
+			this.saveSoon();
+		};
+
 		thresholdSetting.addSlider((slider) => {
 			slider
 				.setLimits(0.1, 0.95, 0.01)
 				.setValue(initialVal)
-				.onChange((value) => {
-					const threshold = Math.round(value * 100) / 100;
-					this.plugin.settings.confidenceThreshold = threshold;
-					badgeEl?.setText(`${Math.round(threshold * 100)}%`);
-					this.saveSoon();
-				});
-			slider.setInstant?.(true);
+				.onChange(applyThreshold);
 			(slider as unknown as { setDisplayFormat?: (format: (value: number) => string) => void }).setDisplayFormat?.(() => "");
 			const sliderEl = slider.sliderEl;
 			if (sliderEl) {
+				sliderEl.addEventListener("input", () => {
+					const val = Number(sliderEl.value);
+					if (Number.isFinite(val)) applyThreshold(val);
+				});
 				sliderEl.removeAttribute("aria-label");
 				sliderEl.removeAttribute("title");
 				const parent = sliderEl.parentElement;
@@ -901,7 +907,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		if (totalTags > 0) {
 			// Toolbar with the tag count and the create action.
 			const toolbar = tagSection.createDiv({ cls: "jev-tag-toolbar" });
-			const statsEl = toolbar.createDiv({
+			toolbar.createDiv({
 				cls: "jev-tag-stats",
 				text: t(lang, "settings.tagLibrary.stats", { total: totalTags }),
 			});

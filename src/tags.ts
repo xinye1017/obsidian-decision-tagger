@@ -76,7 +76,7 @@ export function tagList(raw: unknown): string[] {
 export function inlineTags(body: string): string[] {
 	const names: string[] = [];
 	for (const match of String(body ?? "").matchAll(/(?:^|\s)#([^\s#]+)/g)) {
-		names.push(match[1].replace(/[.,!?;:'"\)\]}>]+$/, ""));
+		names.push(match[1].replace(/[.,!?;:'")\]}>]+$/, ""));
 	}
 	return tagList(names);
 }

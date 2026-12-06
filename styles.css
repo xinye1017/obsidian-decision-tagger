@@ -81,7 +81,7 @@ button.jev-scope-toggle:hover, .jev-scope-toggle:hover { background: var(--backg
 .jev-batch-background { margin-right: auto; }
 .jev-result-summary { font-weight: 600; margin: 20px 0 6px; }
 .jev-tag-list { margin-top: 12px; }
-.jev-tag-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 16px; row-gap: 10px; padding: 16px 0; border-bottom: 1px solid var(--background-modifier-border); }
+.jev-tag-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px 16px; padding: 16px 0; border-bottom: 1px solid var(--background-modifier-border); }
 .jev-tag-info { grid-column: 1; min-width: 0; }
 .jev-tag-name-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .jev-tag-badge { color: var(--text-accent); font-weight: 600; overflow-wrap: anywhere; }

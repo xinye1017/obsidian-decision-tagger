@@ -45,18 +45,21 @@ const context = await esbuild.context({
 
 if (prod) {
 	await context.rebuild();
-	// Copy to vault plugin directory
-	if (!fs.existsSync(vaultPluginDir)) {
-		fs.mkdirSync(vaultPluginDir, { recursive: true });
+	// Copy to local Obsidian vault when running interactively on a configured host
+	const obsidianDir = "D:/Data/Documents/lixinye/.obsidian";
+	if (!process.env.CI && fs.existsSync(obsidianDir)) {
+		if (!fs.existsSync(vaultPluginDir)) {
+			fs.mkdirSync(vaultPluginDir, { recursive: true });
+		}
+		fs.copyFileSync("main.js", path.join(vaultPluginDir, "main.js"));
+		if (fs.existsSync("manifest.json")) {
+			fs.copyFileSync("manifest.json", path.join(vaultPluginDir, "manifest.json"));
+		}
+		if (fs.existsSync("styles.css")) {
+			fs.copyFileSync("styles.css", path.join(vaultPluginDir, "styles.css"));
+		}
+		console.log(`Successfully deployed plugin files to ${vaultPluginDir}`);
 	}
-	fs.copyFileSync("main.js", path.join(vaultPluginDir, "main.js"));
-	if (fs.existsSync("manifest.json")) {
-		fs.copyFileSync("manifest.json", path.join(vaultPluginDir, "manifest.json"));
-	}
-	if (fs.existsSync("styles.css")) {
-		fs.copyFileSync("styles.css", path.join(vaultPluginDir, "styles.css"));
-	}
-	console.log(`Successfully deployed plugin files to ${vaultPluginDir}`);
 	process.exit(0);
 } else {
 	await context.watch();

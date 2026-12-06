@@ -502,17 +502,25 @@ export class BatchTagModal extends Modal {
 						new Notice(this.tr("batch.scanCancelled"));
 					} else {
 						const hasChanges = this.scanned.length > 0;
-						const notice = new Notice(this.tr(hasChanges ? "batch.backgroundDone" : "batch.backgroundNothing", {
+						const summary = this.tr(hasChanges ? "batch.backgroundDone" : "batch.backgroundNothing", {
 							added: this.added,
 							removed: this.removed,
 							failed: this.failed,
-						}), 10000);
-						if (hasChanges || this.failed) {
-							const button = notice.noticeEl.createEl("button", { text: this.tr("batch.reopen") });
+						});
+						let notice: Notice | undefined;
+						if ((hasChanges || this.failed) && typeof document !== "undefined") {
+							const fragment = document.createDocumentFragment();
+							fragment.append(document.createTextNode(`${summary} `));
+							const button = document.createElement("button");
+							button.textContent = this.tr("batch.reopen");
 							button.onclick = () => {
-								notice.hide();
+								notice?.hide();
 								this.open();
 							};
+							fragment.append(button);
+							notice = new Notice(fragment, 10000);
+						} else {
+							new Notice(summary, 10000);
 						}
 					}
 				}

@@ -612,7 +612,7 @@ function tagList(raw) {
 function inlineTags(body) {
   const names = [];
   for (const match of String(body ?? "").matchAll(/(?:^|\s)#([^\s#]+)/g)) {
-    names.push(match[1].replace(/[.,!?;:'"\)\]}>]+$/, ""));
+    names.push(match[1].replace(/[.,!?;:'")\]}>]+$/, ""));
   }
   return tagList(names);
 }
@@ -2098,17 +2098,22 @@ sk-...
     const savedThreshold = Number(this.plugin.settings.confidenceThreshold);
     const initialVal = Math.min(0.95, Math.max(0.1, Number.isFinite(savedThreshold) ? savedThreshold : 0.7));
     let badgeEl = null;
+    const applyThreshold = (raw) => {
+      const clamped = Math.min(0.95, Math.max(0.1, raw));
+      const threshold = Math.round(clamped * 100) / 100;
+      this.plugin.settings.confidenceThreshold = threshold;
+      badgeEl?.setText(`${Math.round(threshold * 100)}%`);
+      this.saveSoon();
+    };
     thresholdSetting.addSlider((slider) => {
-      slider.setLimits(0.1, 0.95, 0.01).setValue(initialVal).onChange((value) => {
-        const threshold = Math.round(value * 100) / 100;
-        this.plugin.settings.confidenceThreshold = threshold;
-        badgeEl?.setText(`${Math.round(threshold * 100)}%`);
-        this.saveSoon();
-      });
-      slider.setInstant?.(true);
+      slider.setLimits(0.1, 0.95, 0.01).setValue(initialVal).onChange(applyThreshold);
       slider.setDisplayFormat?.(() => "");
       const sliderEl = slider.sliderEl;
       if (sliderEl) {
+        sliderEl.addEventListener("input", () => {
+          const val = Number(sliderEl.value);
+          if (Number.isFinite(val)) applyThreshold(val);
+        });
         sliderEl.removeAttribute("aria-label");
         sliderEl.removeAttribute("title");
         const parent = sliderEl.parentElement;
@@ -2156,7 +2161,7 @@ sk-...
     const totalTags = tags.length;
     if (totalTags > 0) {
       const toolbar = tagSection.createDiv({ cls: "jev-tag-toolbar" });
-      const statsEl = toolbar.createDiv({
+      toolbar.createDiv({
         cls: "jev-tag-stats",
         text: t(lang, "settings.tagLibrary.stats", { total: totalTags })
       });
@@ -3083,17 +3088,25 @@ var BatchTagModal = class extends import_obsidian8.Modal {
             new import_obsidian8.Notice(this.tr("batch.scanCancelled"));
           } else {
             const hasChanges = this.scanned.length > 0;
-            const notice = new import_obsidian8.Notice(this.tr(hasChanges ? "batch.backgroundDone" : "batch.backgroundNothing", {
+            const summary = this.tr(hasChanges ? "batch.backgroundDone" : "batch.backgroundNothing", {
               added: this.added,
               removed: this.removed,
               failed: this.failed
-            }), 1e4);
-            if (hasChanges || this.failed) {
-              const button = notice.noticeEl.createEl("button", { text: this.tr("batch.reopen") });
+            });
+            let notice;
+            if ((hasChanges || this.failed) && typeof document !== "undefined") {
+              const fragment = document.createDocumentFragment();
+              fragment.append(document.createTextNode(`${summary} `));
+              const button = document.createElement("button");
+              button.textContent = this.tr("batch.reopen");
               button.onclick = () => {
-                notice.hide();
+                notice?.hide();
                 this.open();
               };
+              fragment.append(button);
+              notice = new import_obsidian8.Notice(fragment, 1e4);
+            } else {
+              new import_obsidian8.Notice(summary, 1e4);
             }
           }
         }
