@@ -1,5 +1,10 @@
 # Decision Tagger 更新说明
 
+## v1.5.1（2026-12-06）
+
+- 修复 Obsidian 社区审核扫描出的 API 兼容、CSS、正则转义与废弃 API 问题（移除 `setInstant`、`noticeEl`、`column-gap` 等）。
+- 为 GitHub Release 构建接入 `actions/attest-build-provenance` 构建溯源认证（`main.js`、`styles.css`、`manifest.json`）。
+
 ## v1.5.0（2026-12-06）
 
 基线版本：`1ec2a2c`（2026-09-29，v1.0.3）
