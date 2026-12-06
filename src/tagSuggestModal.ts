@@ -11,37 +11,108 @@ export class TagSuggestModal extends Modal {
 	private controller?: AbortController;
 	private closed = false;
 	private writing = false;
-	private threshold: number;
-	private modelName = "";
+	private analyzing = false;
+	private started = false;
+	private threshold = 0.7;
 	private error = "";
+	private bodyEl!: HTMLElement;
+	private thresholdBadge!: HTMLSpanElement;
+	private saveTimer = 0;
 	constructor(app: App, private plugin: JevTaggerPlugin, private file: TFile) { super(app); }
 	private tr(key: TranslationKey, params?: Record<string, string | number>): string { return t(this.plugin.settings.language, key, params); }
-	private header(subtitle: string) {
+	private header() {
 		const header = this.contentEl.createDiv({ cls: "jev-tagger-header" });
-		header.createDiv({ cls: "jev-eyebrow", text: "DECISION TAGGER / NOTE" });
 		header.createEl("h2", { text: this.file.basename });
-		header.createDiv({ cls: "jev-tagger-subtitle", text: subtitle });
-		header.createDiv({ cls: "jev-model-label", text: this.modelName });
+	}
+	private clampThreshold(value: number): number {
+		return Number.isFinite(value) ? Math.min(0.95, Math.max(0.1, value)) : 0.7;
+	}
+	private renderShell() {
+		this.contentEl.empty();
+		this.header();
+		this.renderControls();
+		this.bodyEl = this.contentEl.createDiv({ cls: "jev-note-body" });
+	}
+	private renderControls() {
+		const bar = this.contentEl.createDiv({ cls: "jev-note-controls" });
+		const threshold = bar.createEl("label", { cls: "jev-note-threshold" });
+		threshold.createSpan({ cls: "jev-note-control-label", text: this.tr("settings.threshold.name") });
+		const slider = threshold.createEl("input", {
+			cls: "jev-note-threshold-slider",
+			attr: {
+				type: "range",
+				min: "10",
+				max: "95",
+				step: "1",
+				value: String(Math.round(this.threshold * 100)),
+				"aria-label": this.tr("settings.threshold.name"),
+			},
+		});
+		this.thresholdBadge = threshold.createSpan({
+			cls: "jev-threshold-badge",
+			text: `${Math.round(this.threshold * 100)}%`,
+		});
+		slider.oninput = () => this.setThreshold(Number(slider.value) / 100);
+		slider.onchange = () => this.flushThresholdSave();
+		const auto = bar.createEl("label", { cls: "jev-note-autostart" });
+		const toggle = auto.createEl("input", { attr: { type: "checkbox" } });
+		toggle.checked = this.plugin.settings.autoStartClassification;
+		auto.createSpan({ text: this.tr("tagSuggest.autoStart") });
+		toggle.onchange = () => {
+			this.plugin.settings.autoStartClassification = toggle.checked;
+			void this.plugin.saveSettings();
+			if (toggle.checked && !this.started) void this.analyze();
+		};
+	}
+	private setThreshold(value: number) {
+		this.threshold = Math.round(this.clampThreshold(value) * 100) / 100;
+		this.plugin.settings.confidenceThreshold = this.threshold;
+		this.thresholdBadge?.setText(`${Math.round(this.threshold * 100)}%`);
+		if (this.results.length && !this.analyzing && !this.writing) this.renderResults();
+		this.scheduleThresholdSave();
+	}
+	private scheduleThresholdSave() {
+		window.clearTimeout(this.saveTimer);
+		this.saveTimer = window.setTimeout(() => {
+			this.saveTimer = 0;
+			void this.plugin.saveSettings();
+		}, 300);
+	}
+	private flushThresholdSave() {
+		if (!this.saveTimer) return;
+		window.clearTimeout(this.saveTimer);
+		this.saveTimer = 0;
+		void this.plugin.saveSettings();
+	}
+	private renderIdle() {
+		this.bodyEl.empty();
+		this.bodyEl.createDiv({ cls: "jev-note-idle-hint", text: this.tr("tagSuggest.idleHint") });
+		const footer = this.bodyEl.createDiv({ cls: "jev-actions-footer" });
+		footer.createEl("button", { text: this.tr("tagSuggest.close") }).onclick = () => this.close();
+		footer.createEl("button", { text: this.tr("tagSuggest.startButton"), cls: "mod-cta" }).onclick = () => void this.analyze();
 	}
 	async onOpen() {
 		this.closed = false;
 		this.modalEl.addClass("jev-modal-shell");
 		this.contentEl.addClass("jev-tagger-modal");
-		await this.analyze();
+		this.threshold = this.clampThreshold(Number(this.plugin.settings.confidenceThreshold));
+		this.renderShell();
+		if (this.plugin.settings.autoStartClassification) void this.analyze();
+		else this.renderIdle();
 	}
 	private async analyze() {
+		if (this.closed || this.analyzing) return;
+		this.analyzing = true;
+		this.started = true;
 		this.error = "";
-		this.contentEl.empty();
-		this.modelName = `${this.plugin.activeModel.name} · ${this.plugin.activeModel.model}`;
-		this.header(this.tr("tagSuggest.loadingSubtitle"));
-		const progress = new ProgressView(this.contentEl, this.plugin.settings.language);
+		this.bodyEl.empty();
+		const progress = new ProgressView(this.bodyEl, this.plugin.settings.language);
 		progress.indeterminate();
-		const close = this.contentEl.createEl("button", { text: this.tr("tagSuggest.close") });
-		close.onclick = () => this.close();
 		this.controller = this.plugin.createController();
 		try {
 			const session = this.plugin.createEvaluationSession();
-			this.threshold = session.threshold;
+			this.threshold = this.clampThreshold(session.threshold);
+			this.thresholdBadge?.setText(`${Math.round(this.threshold * 100)}%`);
 			const cache = this.app.metadataCache.getFileCache(this.file);
 			const raw: unknown = cache?.frontmatter?.["tags"];
 			const rawTags = Array.isArray(raw)
@@ -57,32 +128,34 @@ export class TagSuggestModal extends Modal {
 			if (!this.closed) this.renderResults();
 		} catch (error) {
 			if (this.closed || (error instanceof ModelError && error.code === "cancelled")) return;
-			this.contentEl.empty(); this.header(this.tr("tagSuggest.loadingSubtitle"));
-			this.contentEl.createDiv({ cls: "jev-inline-error", text: this.tr("tagSuggest.analysisFailed", { error: this.plugin.errorText(error) }), attr: { role: "alert" } });
-			const footer = this.contentEl.createDiv({ cls: "jev-actions-footer" });
+			this.bodyEl.empty();
+			this.bodyEl.createDiv({ cls: "jev-inline-error", text: this.tr("tagSuggest.analysisFailed", { error: this.plugin.errorText(error) }), attr: { role: "alert" } });
+			const footer = this.bodyEl.createDiv({ cls: "jev-actions-footer" });
 			footer.createEl("button", { text: this.tr("tagSuggest.close") }).onclick = () => this.close();
-			footer.createEl("button", { text: this.tr("result.retry"), cls: "mod-cta" }).onclick = () => this.analyze();
-		} finally { this.plugin.releaseController(this.controller); }
+			footer.createEl("button", { text: this.tr("result.retry"), cls: "mod-cta" }).onclick = () => void this.analyze();
+		} finally {
+			this.analyzing = false;
+			this.plugin.releaseController(this.controller);
+		}
 	}
 	private renderResults() {
 		if (this.closed) return;
-		this.contentEl.empty();
-		this.header(this.tr("tagSuggest.resultSubtitle", { threshold: Math.round(this.threshold * 100) }));
+		this.bodyEl.empty();
 		const recommended = this.results.filter(result => isEligible(result, this.threshold));
 		const other = this.results.filter(result => !isEligible(result, this.threshold));
-		this.contentEl.createDiv({ cls: "jev-result-summary", text: this.tr("result.summary", { count: recommended.length, total: this.results.length }), attr: { tabindex: "-1" } });
-		this.contentEl.createDiv({ cls: "jev-score-note", text: this.tr("result.scoreNote") });
-		if (this.error) this.contentEl.createDiv({ cls: "jev-inline-error", text: this.error, attr: { role: "alert" } });
-		const list = this.contentEl.createDiv({ cls: "jev-tag-list" });
+		this.bodyEl.createDiv({ cls: "jev-result-summary", text: this.tr("tagSuggest.relatedTags"), attr: { tabindex: "-1" } });
+		if (this.error) this.bodyEl.createDiv({ cls: "jev-inline-error", text: this.error, attr: { role: "alert" } });
+		const list = this.bodyEl.createDiv({ cls: "jev-tag-list" });
 		if (!recommended.length) list.createDiv({ cls: "jev-tag-empty-state", text: this.tr("tagSuggest.empty") });
 		recommended.forEach(result => this.renderTag(list, result, true));
 		if (other.length) {
-			const details = this.contentEl.createEl("details", { cls: "jev-other-results" });
+			const details = this.bodyEl.createEl("details", { cls: "jev-other-results" });
 			details.createEl("summary", { text: this.tr("result.low", { count: other.length }) });
-			details.createDiv({ cls: "jev-score-note", text: this.tr("result.lowHint") });
-			other.forEach(result => this.renderTag(details, result, false));
+			const body = details.createDiv({ cls: "jev-other-results-body" });
+			body.createDiv({ cls: "jev-score-note", text: this.tr("result.lowHint") });
+			other.forEach(result => this.renderTag(body, result, false));
 		}
-		const footer = this.contentEl.createDiv({ cls: "jev-actions-footer" });
+		const footer = this.bodyEl.createDiv({ cls: "jev-actions-footer" });
 		footer.createEl("button", { text: this.tr("tagSuggest.close") }).onclick = () => this.close();
 		const pending = recommended.filter(result => !this.existingTags.has(result.tagName));
 		if (pending.length) {
@@ -98,11 +171,6 @@ export class TagSuggestModal extends Modal {
 		const name = info.createDiv({ cls: "jev-tag-name-row" });
 		name.createSpan({ cls: "jev-tag-badge", text: `#${result.tagName}` });
 		name.createSpan({ cls: "jev-tag-existing", text: this.tr(existing ? "tagSuggest.alreadyTagged" : recommended ? "result.recommended" : "result.below") });
-		info.createDiv({ cls: "jev-tag-desc", text: result.description });
-		const track = info.createDiv({ cls: "jev-score-track" });
-		track.createEl("meter", { cls: "jev-score-meter", attr: { min: "0", max: "1", value: String(result.probability), "aria-label": `#${result.tagName}`, "aria-valuetext": `${Math.round(result.probability * 100)}%` } });
-		const marker = track.createSpan({ cls: "jev-threshold-marker", attr: { "aria-hidden": "true" } });
-		marker.style.left = `${this.threshold * 100}%`;
 		const actions = row.createDiv({ cls: "jev-tag-actions" });
 		actions.createSpan({ cls: "jev-confidence-score", text: `${Math.round(result.probability * 100)}%` });
 		if (!existing) {
@@ -110,6 +178,10 @@ export class TagSuggestModal extends Modal {
 			button.disabled = this.writing;
 			button.onclick = () => this.apply([result.tagName]);
 		}
+		const track = row.createDiv({ cls: "jev-score-track" });
+		track.createEl("meter", { cls: "jev-score-meter", attr: { min: "0", max: "1", value: String(result.probability), "aria-label": `#${result.tagName}`, "aria-valuetext": `${Math.round(result.probability * 100)}%` } });
+		const marker = track.createSpan({ cls: "jev-threshold-marker", attr: { "aria-hidden": "true" } });
+		marker.style.left = `${this.threshold * 100}%`;
 	}
 	private async apply(tags: string[]) {
 		if (this.writing || this.closed) return;
@@ -129,5 +201,10 @@ export class TagSuggestModal extends Modal {
 			if (!this.closed) this.contentEl.querySelector<HTMLElement>(".jev-result-summary")?.focus();
 		}
 	}
-	onClose() { this.closed = true; this.controller?.abort(); this.contentEl.empty(); }
+	onClose() {
+		this.closed = true;
+		this.controller?.abort();
+		this.flushThresholdSave();
+		this.contentEl.empty();
+	}
 }

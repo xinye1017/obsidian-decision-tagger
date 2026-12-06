@@ -32,6 +32,12 @@ export class ScopePicker {
 		return this.path;
 	}
 
+	/** Restores a previously selected scope without firing the change callback. */
+	setPath(path: string): void {
+		this.path = path;
+		this.render();
+	}
+
 	setDisabled(disabled: boolean): void {
 		this.disabled = disabled;
 		if (disabled) this.close();

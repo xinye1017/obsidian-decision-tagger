@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { build } from 'esbuild';
 
 const built = await build({ stdin: { contents: `export * from './src/modelClient'; export * from './src/keyPool'; export * from './src/keyProbe'; export * from './src/frontmatter'; export * from './src/tags'; export * from './src/batchTagModal'; export {default as PluginClass} from './src/main';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', external: ['obsidian'], write: false });
-const element = () => ({ text: '', setText(value) { this.text = value; }, empty() {}, title: '', disabled: false });
+const element = () => ({ text: '', setText(value) { this.text = value; }, empty() {}, title: '', disabled: false, addClass() {}, removeClass() {}, toggleClass() {}, removeAttribute() {} });
 function load(request = async () => ({ status: 200, json: {} }), timers = {}) {
  const module = { exports: {} };
  const obsidian = { requestUrl: request, Modal: class { constructor(app) { this.app = app; } }, Plugin: class {}, PluginSettingTab: class {}, Notice: class {}, TFolder: class {}, getAllTags: cache => cache.tags || [] };
@@ -58,7 +58,7 @@ test('malformed, incomplete and out-of-range decision answers fail closed', () =
  for (const data of [{}, { answers: {} }, answer({ choice: 'maybe' }), answer({ probabilities: { match: 90 } }), answer({ choice: 'other', confidence: '0.9' }), answer({ choice: 'match', confidence: 2 })]) {
   assert.throws(() => parseResults(data, [tag()]), e => e.code === 'response');
  }
- assert.equal(parseResults(answer(), [tag(), { ...tag('off'), enabled: false }]).length, 1);
+ assert.equal(parseResults(answer(), [tag()]).length, 1);
 });
 test('detection reports the served decision model and omits an unset model ID', async () => {
  let request;
@@ -74,16 +74,15 @@ test('detection reports the served decision model and omits an unset model ID', 
  const failing = load(async () => ({ status: 200, json: { answers: {} } }));
  await assert.rejects(client(failing, { ...profile, model: '' }).detect(), e => e.code === 'response');
 });
-test('decision requests use the snapshot model, enabled rules and optional authentication', async () => {
+test('decision requests use the snapshot model and optional authentication', async () => {
  let request;
  const api = load(async value => { request = value; return { status: 200, json: answer() }; });
  const source = { ...profile }; const bound = client(api, source); source.model = 'changed';
- await bound.evaluateNote({ title: 'Synthetic' }, [tag(), { ...tag('off'), enabled: false }]);
+ await bound.evaluateNote({ title: 'Synthetic' }, [tag()]);
  const payload = JSON.parse(request.body);
  assert.equal(payload.model, 'test-model'); assert.equal(payload.state.title, 'Synthetic');
  assert.equal(payload.questions.q_AI.type, 'choice'); assert.equal(payload.questions.q_AI.instructions, 'Classify');
  assert.deepEqual(payload.questions.q_AI.criteria, { match: 'AI research', other: 'Other topics' });
- assert.equal(payload.questions.q_off, undefined);
  assert.equal(request.url, 'http://localhost:1234/api/alpha/decisions');
  await client(api, profile, []).evaluateNote({}, [tag()]);
  assert.equal(request.headers.Authorization, undefined);
@@ -131,16 +130,18 @@ test('note counts per folder let the scope picker price every level', () => {
 function batch(api, overrides = {}, paths = ['one.md', 'two.md']) {
  const files = paths.map(path => ({ path, basename: path }));
  const session = { client: { profile }, tags: [tag()], threshold: .7 };
- const plugin = { activeModel: profile, settings: { language: 'en', confidenceThreshold: .7 }, batchRunning: false,
+ const plugin = { activeModel: profile, settings: { language: 'en', confidenceThreshold: .7, tags: [tag()] }, batchRunning: false,
   createEvaluationSession: () => session, createController: () => new AbortController(), releaseController() {},
   evaluateFile: async () => [decision()], readFileTags: async () => [],
   /** What a batch round now writes: one plan per note, one result back. */
   applyTagPlan: async (_file, plan) => ({ added: [...plan.add], removed: [...plan.remove], modified: plan.add.length + plan.remove.length > 0 }),
   errorText: e => e.code || e.message, ...overrides };
  const modal = new api.BatchTagModal({ vault: { getMarkdownFiles: () => files } }, plugin);
- modal.progress = { status: element(), value: 0, stage() {}, update(n, total) { this.value = total ? Math.floor(n / total * 100) : 0; } };
+ modal.progress = { el: { addClass() {}, removeClass() {} }, status: element(), value: 0, stage() {}, update(n, total) { this.value = total ? Math.floor(n / total * 100) : 0; } };
  modal.metrics = [element(), element(), element()];
- for (const key of ['detail', 'modelLabel', 'currentFile', 'log', 'start', 'stop']) modal[key] = element();
+ for (const key of ['detail', 'thresholdLabel', 'currentFile', 'log', 'start', 'stop', 'applyBtn', 'backgroundBtn']) modal[key] = element();
+ modal.resultsSection = element();
+ modal.logDetails = { open: false };
  modal.picker = { setDisabled() {} };
  modal.entries = []; modal.addLog = (message, state) => modal.entries.push({ message, state });
  return { modal, plugin };
@@ -148,36 +149,41 @@ function batch(api, overrides = {}, paths = ['one.md', 'two.md']) {
 test('batch progress advances only after completed processing and counts errors honestly', async () => {
  const api = load(); let calls = 0; let current;
  const { modal } = batch(api, { evaluateFile: async () => { assert.equal(current.progress.value, calls * 50); if (++calls === 2) throw new api.ModelError('response'); return [decision()]; } }); current = modal;
- await modal.run(); assert.equal(modal.processed, 2); assert.equal(modal.modified, 1); assert.equal(modal.failed, 1);
- assert.match(modal.progress.status.text, /1 notes failed/); assert.equal(modal.progress.value, 100);
+ await modal.scan(); assert.equal(modal.processed, 2); assert.equal(modal.modified, 1); assert.equal(modal.failed, 1);
+ assert.match(modal.progress.status.text, /1\/2/); assert.equal(modal.failed, 1); assert.equal(modal.progress.value, 100);
 });
 test('stop during evaluation preserves incomplete progress and never writes returned tags', async () => {
  const api = load(); let finish; let writes = 0;
  const { modal, plugin } = batch(api, { evaluateFile: () => new Promise(resolve => { finish = resolve; }), applyTagPlan: async () => { writes++; return { added: ['AI'], removed: [], modified: true }; } });
- const pending = modal.run(); modal.cancel(); finish([decision()]); await pending;
- assert.equal(writes, 0); assert.equal(modal.processed, 0); assert.equal(modal.progress.value, 0); assert.match(modal.progress.status.text, /Stopped/); assert.equal(plugin.batchRunning, false);
+ const pending = modal.scan(); modal.cancel(); finish([decision()]); await pending;
+ assert.equal(writes, 0); assert.equal(modal.processed, 0); assert.equal(modal.progress.value, 0); assert.match(modal.progress.status.text, /stopped/i); assert.equal(plugin.batchRunning, false);
 });
-test('a write that is already in flight when the run stops still counts', async () => {
- const api = load(); let finish; let writes = 0;
- const { modal } = batch(api, { evaluateFile: async () => [decision()], applyTagPlan: () => { writes++; return new Promise(resolve => { finish = resolve; }); } });
- const pending = modal.run(); await new Promise(setImmediate); modal.cancel(); finish({ added: ['AI'], removed: [], modified: true }); await pending;
- assert.equal(writes, 1, 'one plan per note, not one write per tag'); assert.equal(modal.modified, 1); assert.equal(modal.added, 1); assert.equal(modal.processed, 0);
+test('scanning writes nothing until the user applies the scanned plans', async () => {
+ const api = load(); let writes = 0;
+ const { modal } = batch(api, { evaluateFile: async () => [decision()], applyTagPlan: async (_file, plan) => { writes++; return { added: [...plan.add], removed: [...plan.remove], modified: true }; } }, ['one.md']);
+ await modal.scan();
+ assert.equal(writes, 0, 'scanning only proposes changes');
+ assert.equal(modal.scanned.length, 1);
+ await modal.applyScanned();
+ assert.equal(writes, 1);
+ assert.equal(modal.added, 1);
 });
 test('a failed write is reported as a failure and adds nothing', async () => {
  const api = load(); let writes = 0;
  const { modal } = batch(api, { evaluateFile: async () => [decision(), decision({ tagName: 'second' })], applyTagPlan: async () => { writes++; throw new Error('disk'); } }, ['one.md']);
- await modal.run(); assert.equal(writes, 1, 'both tags go into one plan'); assert.equal(modal.failed, 1); assert.equal(modal.modified, 0); assert.equal(modal.added, 0);
+ await modal.scan(); assert.equal(writes, 0);
+ await modal.applyScanned(); assert.equal(writes, 1, 'both tags go into one plan'); assert.equal(modal.failed, 1); assert.equal(modal.modified, 0); assert.equal(modal.added, 0);
 });
 test('authentication failure halts remaining batch; empty scope and concurrent batch do no work', async () => {
  const api = load(); let calls = 0;
  const { modal } = batch(api, { evaluateFile: async () => { calls++; throw new api.ModelError('http', 401); } });
- await modal.run(); assert.equal(calls, 1); assert.equal(modal.progress.value, 50);
- const empty = batch(api, { evaluateFile: async () => { calls++; return []; } }, []); await empty.modal.run(); assert.equal(calls, 1);
- const busy = batch(api, { batchRunning: true }); await busy.modal.run(); assert.match(busy.modal.progress.status.text, /Another batch/);
+ await modal.scan(); assert.equal(calls, 1); assert.equal(modal.progress.value, 50);
+ const empty = batch(api, { evaluateFile: async () => { calls++; return []; } }, []); await empty.modal.scan(); assert.equal(calls, 1);
+ const busy = batch(api, { batchRunning: true }); await busy.modal.scan(); assert.match(busy.modal.progress.status.text, /Another batch/);
 });
 test('a pool that cannot serve any more stops the batch instead of failing note by note', async () => {
  const api = load(); let calls = 0;
- const run = async (error) => { const { modal } = batch(api, { evaluateFile: async () => { calls++; throw error; } }); await modal.run(); return modal; };
+ const run = async (error) => { const { modal } = batch(api, { evaluateFile: async () => { calls++; throw error; } }); await modal.scan(); return modal; };
  const exhausted = await run(new api.ModelError('quota'));
  assert.equal(calls, 1); assert.equal(exhausted.progress.value, 50);
  const broke = await run(new api.ModelError('http', 402));
@@ -186,8 +192,8 @@ test('a pool that cannot serve any more stops the batch instead of failing note 
  assert.equal(calls, 4); assert.equal(flaky.progress.value, 100);
 });
 test('unchanged notes and rescans reset metrics', async () => {
- const api = load(); const { modal } = batch(api, { applyTagPlan: async () => ({ added: [], removed: [], modified: false }) }, ['one.md']);
- await modal.run(); assert.equal(modal.unchanged, 1); assert.equal(modal.modified, 0); await modal.run(); assert.equal(modal.processed, 1); assert.equal(modal.unchanged, 1);
+ const api = load(); const { modal } = batch(api, { readFileTags: async () => ['AI'] }, ['one.md']);
+ await modal.scan(); assert.equal(modal.unchanged, 1); assert.equal(modal.modified, 0); await modal.scan(); assert.equal(modal.processed, 1); assert.equal(modal.unchanged, 1);
 });
 test('multi-key batch runs parallel workers and distributes load across keys', async () => {
  const api = load();
@@ -204,11 +210,29 @@ test('multi-key batch runs parallel workers and distributes load across keys', a
    return [decision()];
   }
  }, ['f1.md', 'f2.md', 'f3.md', 'f4.md', 'f5.md', 'f6.md']);
- await modal.run();
+ await modal.scan();
  assert.equal(modal.processed, 6);
  assert.equal(modal.modified, 6);
  assert.equal(maxInFlight, 3, 'runs 3 workers concurrently with 3 keys');
- assert.match(modal.modelLabel.text, /3 parallel/);
+ assert.equal(modal.thresholdLabel.text, 'Confidence threshold 70%');
+ assert.ok(modal.entries.some(entry => /3 parallel workers/.test(entry.message)), 'logs the worker count');
+});
+test('batch log reports confidence while scanning and after applying', async () => {
+ const api = load();
+ const { modal } = batch(api, { evaluateFile: async () => [decision({ probability: .92 })] }, ['one.md']);
+ await modal.scan();
+ const suggested = modal.entries.find(entry => /Suggest adding/.test(entry.message));
+ assert.match(suggested.message, /#AI 92%/);
+ await modal.applyScanned();
+ const added = modal.entries.find(entry => /Added/.test(entry.message));
+ assert.match(added.message, /#AI 92%/);
+});
+test('batch log reports the top confidence when a note gains nothing', async () => {
+ const api = load();
+ const { modal } = batch(api, { evaluateFile: async () => [decision({ probability: .48, isMatch: false })] }, ['one.md']);
+ await modal.scan();
+ const unchanged = modal.entries.find(entry => /Unchanged/.test(entry.message));
+ assert.match(unchanged.message, /Top score 48%/);
 });
 test('key pool balances concurrent in-flight requests across distinct accounts', async () => {
  const api = load();
@@ -274,36 +298,17 @@ test('overwrite removes the tags a round no longer confirms and keeps the rest',
  const again = await plugin.applyTagPlan(file, api.planTagChanges(await plugin.readFileTags(file), ['AI', 'CV'], managed, true));
  assert.deepEqual(plain(again), { added: [], removed: [], modified: false }, 'a second identical round writes nothing');
 });
-test('a stopped batch never removes a tag it did not confirm', async () => {
- const api = load(); let finish; let removals = 0;
- const { modal } = batch(api, {
-  readFileTags: async () => ['ML'],
-  createEvaluationSession: () => ({ client: { profile }, tags: [tag(), tag('ML')], threshold: .7 }),
-  evaluateFile: () => new Promise(resolve => { finish = resolve; }),
-  applyTagPlan: async (_file, plan) => { removals += plan.remove.length; return { added: [], removed: [...plan.remove], modified: true }; },
- });
- modal.overwrite = true;
- const pending = modal.run();
- await new Promise(setImmediate);
- modal.cancel();
- finish([decision()]);
- await pending;
- assert.equal(removals, 0);
- assert.equal(modal.processed, 0);
-});
-test('an overwrite run reports the tags it dropped next to the ones it added', async () => {
+test('batch scanning only proposes additions and never removes existing tags', async () => {
  const api = load();
  const { modal } = batch(api, {
   readFileTags: async () => ['ML', 'hand-written'],
   createEvaluationSession: () => ({ client: { profile }, tags: [tag(), tag('ML')], threshold: .7 }),
   evaluateFile: async () => [decision()],
  }, ['one.md']);
- modal.overwrite = true;
- await modal.run();
- assert.equal(modal.added, 1); assert.equal(modal.removed, 1);
- assert.equal(modal.modified, 1, 'a note that only lost tags still counts as updated');
- assert.equal(modal.unchanged, 0);
- assert.ok(modal.entries.some(entry => /Removed/.test(entry.message) && /#ML/.test(entry.message)));
+ await modal.scan();
+ assert.equal(modal.added, 1);
+ assert.equal(modal.removed, 0);
+ assert.deepEqual(plain(modal.scanned[0].plan.remove), []);
 });
 test('frontmatter writes preserve other fields and existing tags, avoid duplicates', async () => {
  const api = load(); const plugin = new api.PluginClass(); const data = { tags: ['old'], title: 'Keep', nested: { key: 1 } };
@@ -593,7 +598,6 @@ test('addTagDefinition creates new tag with defaults, strips leading hash, and v
  assert.equal(added.instructions, '这篇笔记是否主要关于 Python？');
  assert.equal(added.matchCriteria, 'Python 及相关主题。');
  assert.equal(added.otherCriteria, '其他主题。');
- assert.equal(added.enabled, true);
 
  // 2. Reject empty name
  await assert.rejects(async () => {
@@ -627,13 +631,11 @@ test('updateTagDefinition updates existing tag criteria and ignores missing tags
   instructions: 'New instructions for ML',
   matchCriteria: 'New match criteria',
   otherCriteria: 'New other criteria',
-  enabled: false,
  });
  assert.equal(ok, true);
  assert.equal(plugin.settings.tags[0].instructions, 'New instructions for ML');
  assert.equal(plugin.settings.tags[0].matchCriteria, 'New match criteria');
  assert.equal(plugin.settings.tags[0].otherCriteria, 'New other criteria');
- assert.equal(plugin.settings.tags[0].enabled, false);
 
  const missing = await plugin.updateTagDefinition('NonExistent', { instructions: 'xyz' });
  assert.equal(missing, false);
@@ -692,6 +694,32 @@ test('renaming leaves hand written criteria alone', async () => {
  const rule = plugin.settings.tags[0];
  assert.equal(rule.name, '人工智能');
  assert.deepEqual([rule.instructions, rule.matchCriteria, rule.otherCriteria], ['Does this note discuss models?', 'Weights, training runs.', 'Deployment.']);
+});
+test('renaming updates default criteria while preserving hand written ones', async () => {
+ const api = load(); const plugin = tagger(api, {}, [{ name: 'AI', enabled: true, instructions: 'Does this note discuss models?', matchCriteria: 'AI and related topics.', otherCriteria: 'Other topics.' }]);
+ await plugin.renameTag('AI', 'ML');
+ const rule = plugin.settings.tags[0];
+ assert.deepEqual([rule.instructions, rule.matchCriteria, rule.otherCriteria], ['Does this note discuss models?', 'ML and related topics.', 'Other topics.']);
+});
+test('switching the plugin language translates generated prompts but keeps custom ones', () => {
+ const api = load();
+ const plugin = tagger(api, {}, [
+  { name: 'AI', enabled: true, instructions: 'Is this note primarily about AI?', matchCriteria: 'AI and related topics.', otherCriteria: 'Other topics.' },
+  { name: 'Custom', enabled: true, instructions: 'Custom question', matchCriteria: 'Custom match', otherCriteria: 'Custom other' },
+ ]);
+ plugin.settings.language = 'zh';
+ assert.equal(plugin.syncDefaultPromptLanguage(), true);
+ const [generated, custom] = plugin.settings.tags;
+ assert.deepEqual([generated.instructions, generated.matchCriteria, generated.otherCriteria], ['这篇笔记是否主要关于 AI？', 'AI 及相关主题。', '其他主题。']);
+ assert.deepEqual([custom.instructions, custom.matchCriteria, custom.otherCriteria], ['Custom question', 'Custom match', 'Custom other']);
+});
+test('renaming default prompts uses the currently selected plugin language', async () => {
+ const api = load();
+ const plugin = tagger(api, {}, [{ name: 'AI', enabled: true, instructions: 'Is this note primarily about AI?', matchCriteria: 'AI and related topics.', otherCriteria: 'Other topics.' }]);
+ plugin.settings.language = 'zh';
+ await plugin.renameTag('AI', '人工智能');
+ const rule = plugin.settings.tags[0];
+ assert.deepEqual([rule.instructions, rule.matchCriteria, rule.otherCriteria], ['这篇笔记是否主要关于 人工智能？', '人工智能 及相关主题。', '其他主题。']);
 });
 test('renaming rejects names that clash, break the rule, or do not exist', async () => {
  const api = load();
@@ -772,6 +800,31 @@ test('renaming a tag writes each affected note once instead of removing then add
  assert.equal(transactions, 1, 'the rename is one transaction, not a removal plus an addition');
  assert.equal(files['note.md'], '---\ntags:\n  - ML\n---\nBody with inline.\n');
 });
+test('renaming waits for the metadata cache before the library recounts tags', async () => {
+ const api = load(); const plugin = new api.PluginClass();
+ const files = { 'note.md': '---\ntags:\n  - AI\n---\nBody\n' };
+ let cachedTags = ['#AI'];
+ const listeners = new Set();
+ const inner = vaultWith(files).app;
+ plugin.settings = { tags: [tag('AI')], language: 'en', apiKeys: { typesafe: [], openrouter: [] }, models: [], activeModelId: 'typesafe', provider: 'typesafe', confidenceThreshold: .7 };
+ plugin.saveSettings = async () => {};
+ plugin.app = {
+  vault: { getMarkdownFiles: () => [{ path: 'note.md' }], read: inner.vault.read, modify: inner.vault.modify },
+  metadataCache: {
+   getFileCache: () => ({ tags: cachedTags }),
+   on: (_name, callback) => { listeners.add(callback); return { callback }; },
+   offref: (ref) => { listeners.delete(ref.callback); },
+  },
+  fileManager: { processFrontMatter: async (file, fn) => inner.fileManager.processFrontMatter(file, fn) },
+ };
+ const pending = plugin.renameTag('AI', 'ML');
+ await new Promise(resolve => setTimeout(resolve, 10));
+ cachedTags = ['#ML'];
+ for (const callback of [...listeners]) callback({ path: 'note.md' });
+ const result = await pending;
+ assert.equal(result.notes, 1);
+ assert.equal(listeners.size, 0, 'the cache listener is released after the recount');
+});
 
 test('probing a pool overlaps requests instead of waiting for each round trip', async () => {
  const api = load(async () => { await new Promise(resolve => setTimeout(resolve, 20)); return { status: 200, json: { model: 'served', answers: { q_detect: { type: 'choice', choice: 'match', confidence: .9 } } } }; });
@@ -802,4 +855,57 @@ test('a profile without a model ID sends a body that is still valid JSON', async
  await new api.ModelClient({ ...profile, model: '' }, new api.KeyPool(['k'])).evaluateNote({ title: 'x' }, [tag()]);
  assert.doesNotThrow(() => JSON.parse(body));
  assert.equal(JSON.parse(body).model, undefined);
+});
+test('decision model catalog builds provider endpoints, filters non-decision models and rotates keys', async () => {
+ const seen = [];
+ const api = load(async req => {
+  seen.push({ url: req.url, auth: req.headers.Authorization });
+  if (req.headers.Authorization === 'Bearer bad') return { status: 401, json: {} };
+  if (req.url.includes('openrouter.ai')) {
+   return {
+    status: 200,
+    json: {
+     data: [
+      { id: 'liquid/d1.3-ultra', name: 'LiquidAI: d1.3-ultra', architecture: { output_modalities: ['decisions'] } },
+      { id: 'openai/gpt-4o', name: 'GPT-4o', architecture: { output_modalities: ['text'] } },
+      { id: 'perplexity/pplx-decider', architecture: { modality: 'text->decisions' } },
+     ],
+    },
+   };
+  }
+  return {
+   status: 200,
+   json: { models: [{ name: 'jev-latest' }, { name: 'jev-preview' }] },
+  };
+ });
+ assert.equal(api.catalogEndpoint({ id: 'openrouter', name: 'OpenRouter', endpoint: api.PROVIDERS.openrouter.endpoint, model: '' }), 'https://openrouter.ai/api/v1/models?output_modalities=decisions');
+ assert.equal(api.catalogEndpoint({ id: 'typesafe', name: 'TypeSafe', endpoint: api.PROVIDERS.typesafe.endpoint, model: '' }), 'https://api.typesafe.ai/v1/models');
+ const orPool = new api.KeyPool(['bad', 'good']);
+ const orModels = await api.fetchDecisionModels({ id: 'openrouter', name: 'OpenRouter', endpoint: api.PROVIDERS.openrouter.endpoint, model: '' }, orPool);
+ assert.deepEqual(plain(orModels), [
+  { id: 'liquid/d1.3-ultra', name: 'LiquidAI: d1.3-ultra' },
+  { id: 'perplexity/pplx-decider' },
+ ]);
+ assert.equal(seen[0].auth, 'Bearer bad');
+ assert.equal(seen[1].auth, 'Bearer good');
+ const tsModels = await api.fetchDecisionModels({ id: 'typesafe', name: 'TypeSafe', endpoint: api.PROVIDERS.typesafe.endpoint, model: '' }, new api.KeyPool(['ts-key']));
+ assert.deepEqual(plain(tsModels), [{ id: 'jev-latest' }, { id: 'jev-preview' }]);
+});
+test('countNotesByTag counts unique notes per tag case-insensitively', () => {
+ const api = load();
+ const plugin = new api.PluginClass({}, {});
+ const notes = [{ path: 'a.md' }, { path: 'b.md' }, { path: 'c.md' }];
+ const caches = {
+  'a.md': { tags: ['#AI', '#ai', '#News'] },
+  'b.md': { tags: ['#ai'] },
+  'c.md': null,
+ };
+ plugin.app = {
+  vault: { getMarkdownFiles: () => notes },
+  metadataCache: { getFileCache: file => caches[file.path] },
+ };
+ const counts = plugin.countNotesByTag();
+ assert.equal(counts.get('ai'), 2);
+ assert.equal(counts.get('news'), 1);
+ assert.equal(counts.get('missing'), undefined);
 });

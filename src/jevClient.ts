@@ -3,7 +3,6 @@ export interface TagDefinition {
 	instructions: string;
 	matchCriteria: string;
 	otherCriteria: string;
-	enabled: boolean;
 }
 
 export interface JevAnswer {

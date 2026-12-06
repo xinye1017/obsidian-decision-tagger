@@ -24,7 +24,17 @@ export class TFolder {
 export class Plugin {}
 const ICONS: Record<string, string> = { folder: '▸', 'folder-open': '▾', 'corner-up-left': '↰', 'chevron-down': '⌄', 'chevron-up': '⌃', 'trash-2': '✕', 'more-horizontal': '⋯' };
 export const setIcon = (parent: HTMLElement, icon: string) => { const node = document.createElement('span'); node.className = 'svg-icon'; node.textContent = ICONS[icon] ?? '•'; parent.append(node); };
-export class Notice { constructor(public text: string) { document.querySelector('#notice')!.textContent = text; } }
+export class Notice {
+ noticeEl: HTMLElement;
+ constructor(public text: string) {
+  this.noticeEl = document.createElement('div');
+  this.noticeEl.className = 'notice';
+  this.noticeEl.textContent = text;
+  document.body.append(this.noticeEl);
+  document.querySelector('#notice')!.textContent = text;
+ }
+ hide() { this.noticeEl.remove(); }
+}
 export const getAllTags = (cache: any) => cache?.tags || [];
 export const requestUrl = async () => ({ status: 200, json: { choices: [{ message: { content: '{"results":[{"tagName":"test","isMatch":true,"probability":0.99,"reason":"Test"}]}' } }] } });
 export class Modal {

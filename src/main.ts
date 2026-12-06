@@ -1,4 +1,4 @@
-import { getAllTags, Notice, Plugin, TFile } from "obsidian";
+import { getAllTags, Notice, Plugin, TFile, type EventRef } from "obsidian";
 import { NoteEvaluationResult, TagDefinition } from "./jevClient";
 import { ModelClient, ModelError, migrateModels, isEligible, ModelProfile, PROVIDERS } from "./modelClient";
 import { KeyPool, sameKeys } from "./keyPool";
@@ -9,6 +9,7 @@ import { TagSuggestModal } from "./tagSuggestModal";
 import { BatchTagModal } from "./batchTagModal";
 import { TagModal } from "./tagModal";
 import { t, TranslationKey } from "./i18n";
+import { promptDefaults, renamedDefaultPrompts, translateDefaultPrompts } from "./tagPrompts";
 
 const LEGACY_DEFAULT_TAG_RULES = [
 	{
@@ -50,6 +51,7 @@ export default class JevTaggerPlugin extends Plugin {
 	/** Shared by every session so rotation continues across notes and commands. */
 	keyPool = new KeyPool();
 	private controllers = new Set<AbortController>();
+	private batchModal?: BatchTagModal;
 
 	private tr(key: TranslationKey, params?: Record<string, string | number>): string {
 		return t(this.settings.language, key, params);
@@ -105,7 +107,7 @@ export default class JevTaggerPlugin extends Plugin {
 			id: "jev-batch-tag-all",
 			name: this.tr("command.batchTagAll"),
 			callback: () => {
-				new BatchTagModal(this.app, this).open();
+				this.openBatchPanel();
 			},
 		});
 
@@ -151,6 +153,13 @@ export default class JevTaggerPlugin extends Plugin {
 		this.controllers.forEach(controller => controller.abort());
 	}
 
+	/** Reopens the same panel so a background scan keeps its progress and results. */
+	public openBatchPanel(): void {
+		if (this.batchModal?.isOpenPanel()) return;
+		if (!this.batchModal) this.batchModal = new BatchTagModal(this.app, this);
+		this.batchModal.open();
+	}
+
 	syncActiveModel() {
 		const provider = this.settings.provider || "typesafe";
 		const config = PROVIDERS[provider] || PROVIDERS.typesafe;
@@ -188,11 +197,21 @@ export default class JevTaggerPlugin extends Plugin {
 		const { apiKey, endpoint, ...current } = savedData || {};
 		const migrated = migrateModels(savedData);
 		const rawTags = savedData?.tags;
-		const tags: TagDefinition[] = Array.isArray(rawTags) ? (rawTags as TagDefinition[]) : [];
+		const tags: TagDefinition[] = Array.isArray(rawTags)
+			? (rawTags as Array<Partial<TagDefinition>>)
+				.filter(tag => typeof tag?.name === "string" && tag.name.trim())
+				.map(tag => ({
+					name: tag.name!.replace(/^#/, "").trim(),
+					instructions: typeof tag.instructions === "string" ? tag.instructions : "",
+					matchCriteria: typeof tag.matchCriteria === "string" ? tag.matchCriteria : "",
+					otherCriteria: typeof tag.otherCriteria === "string" ? tag.otherCriteria : "",
+				}))
+			: [];
 		this.settings = { ...DEFAULT_SETTINGS, ...current, ...migrated, tags };
 		this.syncActiveModel();
 		this.syncKeyPool();
 
+		let changed = false;
 		// Remove unchanged built-in rules from older versions while preserving custom rules.
 		if (Array.isArray(rawTags)) {
 			const filteredTags = this.settings.tags.filter(
@@ -207,9 +226,19 @@ export default class JevTaggerPlugin extends Plugin {
 			);
 			if (filteredTags.length !== this.settings.tags.length) {
 				this.settings.tags = filteredTags;
-				await this.saveData(this.settings);
+				changed = true;
 			}
 		}
+		if (this.syncDefaultPromptLanguage()) changed = true;
+		if (changed) await this.saveData(this.settings);
+	}
+
+	/** Keeps generated prompts in the language currently selected in the plugin. */
+	public syncDefaultPromptLanguage(): boolean {
+		return this.settings.tags.reduce(
+			(changed, tag) => translateDefaultPrompts(tag, this.settings.language) || changed,
+			false,
+		);
 	}
 
 	async saveSettings() {
@@ -232,12 +261,12 @@ export default class JevTaggerPlugin extends Plugin {
 		return { id: config.id, name: config.name, endpoint: config.endpoint, model: config.model };
 	}
 
-	createEvaluationSession() {
+	createEvaluationSession(tags?: TagDefinition[]) {
 		this.syncKeyPool();
 		const client = new ModelClient(this.activeModel, this.keyPool);
-		const tags = this.settings.tags.map(tag => ({ ...tag }));
-		if (!tags.some(tag => tag.enabled)) throw new Error(this.tr("error.noTags"));
-		return { client, tags, threshold: this.settings.confidenceThreshold };
+		const selected = (tags ?? this.settings.tags).map(tag => ({ ...tag }));
+		if (!selected.length) throw new Error(this.tr("error.noTags"));
+		return { client, tags: selected, threshold: this.settings.confidenceThreshold };
 	}
 
 	createController() {
@@ -518,6 +547,25 @@ export default class JevTaggerPlugin extends Plugin {
 		});
 	}
 
+	/** Counts how many markdown notes in the vault carry each tag (deduplicated per note). */
+	public countNotesByTag(): Map<string, number> {
+		const counts = new Map<string, number>();
+		const files = this.app.vault.getMarkdownFiles ? this.app.vault.getMarkdownFiles() : [];
+		for (const file of files) {
+			const cache = this.app.metadataCache?.getFileCache ? this.app.metadataCache.getFileCache(file) : null;
+			if (!cache) continue;
+			const tags = getAllTags(cache) || [];
+			const seenInFile = new Set<string>();
+			for (const found of tags) {
+				const key = tagKey(String(found));
+				if (!key || seenInFile.has(key)) continue;
+				seenInFile.add(key);
+				counts.set(key, (counts.get(key) ?? 0) + 1);
+			}
+		}
+		return counts;
+	}
+
 	/**
 	 * Renames a tag and applies it in one go: the library rule and every note
 	 * that carried the old name end up on the new one. Notes that only had the
@@ -544,22 +592,50 @@ export default class JevTaggerPlugin extends Plugin {
 		for (const file of notes) {
 			await this.applyTagPlan(file, { add: [newName], remove: [oldName] });
 		}
+		await this.waitForTagCache(notes, newName);
 
-		const generated = this.generatedCriteria(target, oldName, newName);
+		const generated = renamedDefaultPrompts(target, newName, this.settings.language);
 		if (generated) Object.assign(target, generated);
 		target.name = newName;
 		await this.saveSettings();
 		return { notes: notes.length, from: oldName, to: newName };
 	}
 
-	/** The two rule shapes this plugin generates for a tag name, in either UI language. */
-	private generatedCriteria(tag: TagDefinition, oldName: string, newName: string): Partial<TagDefinition> | null {
-		const patterns = [
-			(name: string) => ({ instructions: `Is this note primarily about ${name}?`, matchCriteria: `${name} and related topics.`, otherCriteria: "Other topics." }),
-			(name: string) => ({ instructions: `这篇笔记是否主要关于 ${name}？`, matchCriteria: `${name} 及相关主题。`, otherCriteria: "其他主题。" }),
-		];
-		const generated = patterns.find((pattern) => pattern(oldName).instructions === tag.instructions);
-		return generated ? generated(newName) : null;
+	/**
+	 * The files are already written, but the settings page counts tags from the
+	 * metadata cache. Wait for that cache to report the new name, otherwise the
+	 * refreshed library shows the renamed tag with a count of zero.
+	 */
+	private async waitForTagCache(files: TFile[], tag: string): Promise<void> {
+		const cache = this.app.metadataCache;
+		if (!files.length || !cache?.on || !cache?.offref) return;
+		const key = tagKey(tag);
+		const pending = new Set(files.map(file => file.path));
+		const hasTag = (file: TFile) => {
+			const data = cache.getFileCache(file);
+			const tags = data ? getAllTags(data) || [] : [];
+			return tags.some(found => tagKey(String(found)) === key);
+		};
+		await new Promise<void>(resolve => {
+			let ref: EventRef | null = null;
+			let timer = 0;
+			let settled = false;
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				window.clearTimeout(timer);
+				if (ref) cache.offref(ref);
+				resolve();
+			};
+			const check = (file: TFile) => {
+				if (!pending.has(file.path) || !hasTag(file)) return;
+				pending.delete(file.path);
+				if (!pending.size) finish();
+			};
+			ref = cache.on("changed", check);
+			timer = window.setTimeout(finish, 3000);
+			files.forEach(check);
+		});
 	}
 
 	/**
@@ -617,12 +693,12 @@ export default class JevTaggerPlugin extends Plugin {
 
 		for (const t of sortedTags) {
 			if (!existingNames.has(t.name)) {
+				const defaults = promptDefaults(t.name, this.settings.language)!;
 				this.settings.tags.push({
 					name: t.name,
-					instructions: `Is this note primarily about ${t.name}?`,
-					matchCriteria: `${t.name} and related topics.`,
-					otherCriteria: "Other topics.",
-					enabled: true,
+					instructions: defaults.instructions,
+					matchCriteria: defaults.matchCriteria,
+					otherCriteria: defaults.otherCriteria,
 				});
 				existingNames.add(t.name);
 				addedCount++;
@@ -652,23 +728,13 @@ export default class JevTaggerPlugin extends Plugin {
 			throw new Error(this.tr("tagModal.errorDuplicateName", { tag: cleanName }));
 		}
 
-		const lang = this.settings.language;
-		const defaultInstructions = lang === "zh"
-			? `这篇笔记是否主要关于 ${cleanName}？`
-			: `Is this note primarily about ${cleanName}?`;
-		const defaultMatchCriteria = lang === "zh"
-			? `${cleanName} 及相关主题。`
-			: `${cleanName} and related topics.`;
-		const defaultOtherCriteria = lang === "zh"
-			? "其他主题。"
-			: "Other topics.";
+		const defaults = promptDefaults(cleanName, this.settings.language)!;
 
 		this.settings.tags.push({
 			name: cleanName,
-			instructions: tag.instructions?.trim() || defaultInstructions,
-			matchCriteria: tag.matchCriteria?.trim() || defaultMatchCriteria,
-			otherCriteria: tag.otherCriteria?.trim() || defaultOtherCriteria,
-			enabled: tag.enabled !== undefined ? tag.enabled : true,
+			instructions: tag.instructions?.trim() || defaults.instructions,
+			matchCriteria: tag.matchCriteria?.trim() || defaults.matchCriteria,
+			otherCriteria: tag.otherCriteria?.trim() || defaults.otherCriteria,
 		});
 
 		await this.saveSettings();
@@ -682,30 +748,17 @@ export default class JevTaggerPlugin extends Plugin {
 		const target = this.settings.tags.find((t) => t.name === originalName);
 		if (!target) return false;
 
-		const lang = this.settings.language;
-		const defaultInstructions = lang === "zh"
-			? `这篇笔记是否主要关于 ${originalName}？`
-			: `Is this note primarily about ${originalName}?`;
-		const defaultMatchCriteria = lang === "zh"
-			? `${originalName} 及相关主题。`
-			: `${originalName} and related topics.`;
-		const defaultOtherCriteria = lang === "zh"
-			? "其他主题。"
-			: "Other topics.";
+		const defaults = promptDefaults(originalName, this.settings.language)!;
 
 		if (updated.instructions !== undefined) {
-			target.instructions = updated.instructions.trim() || defaultInstructions;
+			target.instructions = updated.instructions.trim() || defaults.instructions;
 		}
 		if (updated.matchCriteria !== undefined) {
-			target.matchCriteria = updated.matchCriteria.trim() || defaultMatchCriteria;
+			target.matchCriteria = updated.matchCriteria.trim() || defaults.matchCriteria;
 		}
 		if (updated.otherCriteria !== undefined) {
-			target.otherCriteria = updated.otherCriteria.trim() || defaultOtherCriteria;
+			target.otherCriteria = updated.otherCriteria.trim() || defaults.otherCriteria;
 		}
-		if (updated.enabled !== undefined) {
-			target.enabled = updated.enabled;
-		}
-
 		await this.saveSettings();
 		return true;
 	}

@@ -24,6 +24,11 @@ export interface ModelDetection {
 	inputTokens: number;
 }
 
+export interface CatalogModel {
+	id: string;
+	name?: string;
+}
+
 /** Path appended to a plain base URL, matching the OpenRouter Decisions API. */
 const DECISIONS_SUFFIX = "/api/alpha/decisions";
 /** Bases that already host the decisions API below them. */
@@ -198,6 +203,126 @@ export function resolveEndpoint(profile: ModelProfile): string {
 	return url.toString();
 }
 
+export function catalogEndpoint(profile: ModelProfile): string {
+	const url = new URL(profile.endpoint.trim());
+	url.hash = "";
+	if (isNoulProvider(profile)) {
+		url.pathname = "/api/v1/models";
+		url.search = "?output_modalities=decisions";
+	} else {
+		url.pathname = "/v1/models";
+		url.search = "";
+	}
+	return url.toString();
+}
+
+function isDecisionCatalogItem(item: Record<string, unknown>): boolean {
+	const arch = item.architecture && typeof item.architecture === "object"
+		? (item.architecture as Record<string, unknown>)
+		: null;
+	if (Array.isArray(arch?.output_modalities)) {
+		return arch.output_modalities.includes("decisions");
+	}
+	if (Array.isArray(item.output_modalities)) {
+		return item.output_modalities.includes("decisions");
+	}
+	if (typeof arch?.modality === "string") {
+		return arch.modality.toLowerCase().includes("decisions");
+	}
+	if (typeof item.type === "string") {
+		return ["decision", "decisions", "systemone"].includes(item.type.toLowerCase());
+	}
+	return true;
+}
+
+/** Extracts decision-capable models from OpenRouter (`data`) or TypeSafe (`models`) catalog responses. */
+export function filterDecisionModels(data: unknown): CatalogModel[] {
+	const record = data && typeof data === "object" ? (data as Record<string, unknown>) : null;
+	const rawList = Array.isArray(data)
+		? data
+		: Array.isArray(record?.data)
+		? record.data
+		: Array.isArray(record?.models)
+		? record.models
+		: [];
+	const seen = new Set<string>();
+	const result: CatalogModel[] = [];
+	for (const entry of rawList) {
+		if (!entry || typeof entry !== "object") continue;
+		const item = entry as Record<string, unknown>;
+		if (!isDecisionCatalogItem(item)) continue;
+		const rawId = typeof item.id === "string" && item.id.trim()
+			? item.id.trim()
+			: typeof item.name === "string" && item.name.trim()
+			? item.name.trim()
+			: "";
+		if (!rawId || seen.has(rawId)) continue;
+		seen.add(rawId);
+		const rawName = typeof item.name === "string" ? item.name.trim() : "";
+		result.push(rawName && rawName !== rawId ? { id: rawId, name: rawName } : { id: rawId });
+	}
+	return result;
+}
+
+function getJsonOnce(url: string, key: string | null, signal?: AbortSignal): Promise<unknown> {
+	return new Promise<unknown>((resolve, reject) => {
+		let settled = false;
+		const timer = window.setTimeout(() => finish(new ModelError("timeout")), 60_000);
+		const abort = () => finish(new ModelError("cancelled"));
+		const finish = (error?: ModelError, value?: unknown) => {
+			if (settled) return;
+			settled = true;
+			window.clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+			if (error) reject(error); else resolve(value);
+		};
+		signal?.addEventListener("abort", abort, { once: true });
+		Promise.resolve().then(() => {
+			if (signal?.aborted) throw new ModelError("cancelled");
+			return requestUrl({
+				url,
+				method: "GET",
+				throw: false,
+				headers: key ? { Authorization: `Bearer ${key}` } : {},
+			});
+		}).then(response => {
+			if (settled) return;
+			if (response.status < 200 || response.status >= 300) return finish(new ModelError("http", response.status));
+			try { finish(undefined, response.json); } catch { finish(new ModelError("response")); }
+		}, (error: unknown) => finish(error instanceof ModelError ? error : new ModelError("network")));
+	});
+}
+
+/** Fetches the provider's model catalog using the active key pool and filters to decision models. */
+export async function fetchDecisionModels(profile: ModelProfile, pool: KeyPool = new KeyPool(), signal?: AbortSignal): Promise<CatalogModel[]> {
+	validateProfile(profile);
+	if (signal?.aborted) throw new ModelError("cancelled");
+	const url = catalogEndpoint(profile);
+	const anonymous = pool.size === 0;
+	const attempts = anonymous ? 1 : pool.size;
+	let lastError: ModelError | null = null;
+	for (let attempt = 0; attempt < attempts; attempt++) {
+		const key = anonymous ? null : pool.take() ?? null;
+		if (!anonymous && !key) break;
+		const started = Date.now();
+		try {
+			const data = await getJsonOnce(url, key, signal);
+			if (key) pool.record(key, "healthy", Date.now() - started, 200);
+			if (signal?.aborted) throw new ModelError("cancelled");
+			return filterDecisionModels(data);
+		} catch (error) {
+			const failure = error instanceof ModelError ? error : new ModelError("network");
+			if (failure.code !== "http") throw failure;
+			if (key) pool.record(key, classifyStatus(failure.status), Date.now() - started, failure.status);
+			lastError = failure;
+		} finally {
+			if (key) pool.release(key);
+		}
+	}
+	if (signal?.aborted) throw new ModelError("cancelled");
+	throw lastError ?? new ModelError("quota");
+}
+
 function score(value: unknown): number {
 	if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) throw new ModelError("response");
 	return value;
@@ -209,12 +334,12 @@ export function servedModel(data: unknown, fallback: string): string {
 }
 
 /**
- * Reads one `choice` answer per enabled tag from the decision response.
+ * Reads one `choice` answer per tag from the decision response.
  * Answers must be present exactly once; anything else fails closed.
  */
 export function parseResults(data: unknown, tags: TagDefinition[]): NoteEvaluationResult[] {
 	const resp = data && typeof data === "object" ? (data as DecisionResponse) : null;
-	return tags.filter(t => t.enabled).map(tag => {
+	return tags.map(tag => {
 		const answer = resp?.answers?.[`q_${tag.name}`];
 		if (!answer) throw new ModelError("response");
 		if (typeof answer.choice === "string" && ["match", "other"].includes(answer.choice)) {
@@ -324,22 +449,21 @@ export class ModelClient {
 		throw lastError ?? new ModelError("quota");
 	}
 
-	/** Sends one question per enabled tag and returns the parsed decisions. */
+	/** Sends one question per tag and returns the parsed decisions. */
 	async evaluateNote(state: Record<string, unknown> | string, tags: TagDefinition[], signal?: AbortSignal): Promise<NoteEvaluationResult[]> {
-		const enabled = tags.filter(t => t.enabled);
-		if (!enabled.length) return [];
+		if (!tags.length) return [];
 		const isNoul = isNoulProvider(this.profile);
 		const formattedState = isNoul ? formatStateAsString(state) : state;
-		const body = this.body(formattedState, this.questions(enabled, isNoul));
+		const body = this.body(formattedState, this.questions(tags, isNoul));
 		const data = await this.post(body, signal);
-		return parseResults(data, enabled);
+		return parseResults(data, tags);
 	}
 
 	/** The questions for one tag set, serialised only when the set actually changes. */
-	private questions(enabled: TagDefinition[], isNoul: boolean): string {
-		const key = `${isNoul ? "noul" : "choice"}|${enabled.map(tag => `${tag.name}\u0000${tag.instructions}\u0000${tag.matchCriteria}\u0000${tag.otherCriteria}`).join("\u0001")}`;
+	private questions(tags: TagDefinition[], isNoul: boolean): string {
+		const key = `${isNoul ? "noul" : "choice"}|${tags.map(tag => `${tag.name}\u0000${tag.instructions}\u0000${tag.matchCriteria}\u0000${tag.otherCriteria}`).join("\u0001")}`;
 		if (this.questionsCache?.key !== key) {
-			const built = Object.fromEntries(enabled.map(tag => [
+			const built = Object.fromEntries(tags.map(tag => [
 				`q_${tag.name}`,
 				isNoul ? {
 					type: "noul",

@@ -1,12 +1,13 @@
-import { App, type ExtraButtonComponent, Modal, Notice, PluginSettingTab, Setting, setIcon } from "obsidian";
+import { App, type ExtraButtonComponent, Notice, PluginSettingTab, Setting, setIcon } from "obsidian";
 import type JevTaggerPlugin from "./main";
 import type { TagDefinition } from "./jevClient";
-import { BatchTagModal } from "./batchTagModal";
 import { TagModal } from "./tagModal";
+import { TagNotesModal } from "./tagNotesModal";
 import { Language, LANGUAGES, LANGUAGE_OPTIONS, TranslationKey, t } from "./i18n";
-import { ModelClient, ModelError, ModelProfile, ModelProvider, PROVIDERS, validateProfile } from "./modelClient";
+import { type CatalogModel, ModelClient, ModelError, ModelProfile, ModelProvider, PROVIDERS, fetchDecisionModels, validateProfile } from "./modelClient";
 import { classifyStatus, KeyPool, parseApiKeys } from "./keyPool";
 import { probeKeys } from "./keyProbe";
+import { tagKey } from "./tags";
 
 /** Typing and dragging both fire onChange per keystroke or per pixel. */
 const SAVE_DEBOUNCE_MS = 300;
@@ -17,8 +18,11 @@ export interface JevTaggerSettings {
 	apiKeys: Record<ModelProvider, string[]>;
 	models: ModelProfile[];
 	activeModelId: string;
+	modelCatalog?: Partial<Record<ModelProvider, CatalogModel[]>>;
 	language: Language;
 	confidenceThreshold: number;
+	/** Whether opening the single-note panel starts classification immediately. */
+	autoStartClassification: boolean;
 	tags: TagDefinition[];
 }
 
@@ -33,8 +37,10 @@ export const DEFAULT_SETTINGS: JevTaggerSettings = {
 		{ id: "openrouter", name: "OpenRouter", endpoint: PROVIDERS.openrouter.endpoint, model: PROVIDERS.openrouter.model },
 	],
 	activeModelId: "typesafe",
+	modelCatalog: {},
 	language: "zh",
 	confidenceThreshold: 0.70,
+	autoStartClassification: true,
 	tags: [],
 };
 
@@ -42,6 +48,8 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 	plugin: JevTaggerPlugin;
 	private saveTimer = 0;
 	private testController: AbortController | null = null;
+	private catalogController: AbortController | null = null;
+	private menuCleanup: (() => void) | null = null;
 
 	constructor(app: App, plugin: JevTaggerPlugin) {
 		super(app, plugin);
@@ -89,9 +97,22 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		this.testController = null;
 	}
 
+	private abortCatalogFetch() {
+		if (!this.catalogController) return;
+		this.catalogController.abort();
+		this.catalogController = null;
+	}
+
+	private closeModelMenus() {
+		this.menuCleanup?.();
+		this.menuCleanup = null;
+	}
+
 	hide(): void {
 		this.flushSave();
 		this.abortTest();
+		this.abortCatalogFetch();
+		this.closeModelMenus();
 	}
 
 	private renderModels(container: HTMLElement) {
@@ -116,57 +137,20 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 				});
 			});
 
-		// 2. Model ID (Editable)
-		const defaultModel = PROVIDERS[activeProvider]?.model || "jev-latest";
-		new Setting(panel)
-			.setName(tr("model.id"))
-			.addText(text => {
-				text.setPlaceholder(defaultModel)
-					.setValue(profile.model)
-					.onChange(async value => {
-						const val = value.trim();
-						profile.model = val;
-						const found = this.plugin.settings.models.find(m => m.id === this.plugin.settings.provider);
-						if (found) found.model = val;
-						this.saveSoon();
-					});
-			});
-
-		// 3. API Key (supports single key, comma/line separated keys, paste batch import, and connection test)
+		// 2. API Key (comes before Model ID so users enter keys first, then refresh/test models)
 		let keyInput: HTMLInputElement;
 		let isRevealed = false;
 		let isBatchOpen = false;
-		let isTesting = false;
 		let batchBtnEl: HTMLElement | undefined;
-		let testBtn: ExtraButtonComponent;
-		let testBtnEl: HTMLElement | undefined;
 		const currentKeys = this.poolKeys();
 		const defaultPlaceholder = activeProvider === "openrouter" ? "sk-or-v1-..., sk-or-v2-..." : "apikey_1, apikey_2...";
 
 		const keySetting = new Setting(panel).setName(tr("model.key"));
-
 		const countHintEl = keySetting.descEl.createDiv({ cls: "jev-key-count-hint" });
-		const testStatusEl = keySetting.descEl.createDiv({ cls: "jev-key-test-status is-hidden" });
-		const syncKeyDescVisibility = () => {
-			const hasCount = !!countHintEl.textContent;
-			const hasStatus = !testStatusEl.hasClass("is-hidden") && !!testStatusEl.textContent;
-			keySetting.descEl.toggleClass("is-hidden", !hasCount && !hasStatus);
-		};
 		const updateCountHint = (count: number) => {
-			countHintEl.setText(count > 1 ? tr("model.keyCount", { count }) : "");
-			syncKeyDescVisibility();
-		};
-		const updateTestStatus = (text: string, state?: "pending" | "success" | "error") => {
-			testStatusEl.removeClass("is-pending", "is-success", "is-error");
-			if (!text) {
-				testStatusEl.setText("");
-				testStatusEl.addClass("is-hidden");
-			} else {
-				testStatusEl.setText(text);
-				testStatusEl.removeClass("is-hidden");
-				if (state) testStatusEl.addClass(`is-${state}`);
-			}
-			syncKeyDescVisibility();
+			const text = count > 1 ? tr("model.keyCount", { count }) : "";
+			countHintEl.setText(text);
+			keySetting.descEl.toggleClass("is-hidden", !text);
 		};
 		updateCountHint(currentKeys.length);
 
@@ -179,100 +163,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 			}
 		};
 
-		const runConnectionTest = async () => {
-			if (isTesting) return;
-			this.flushSave();
-			this.plugin.syncActiveModel();
-			this.plugin.syncKeyPool();
-			const keys = this.poolKeys();
-			if (!keys.length) {
-				const msg = tr("model.keyEmptyNotice");
-				updateTestStatus(msg, "error");
-				new Notice(msg);
-				return;
-			}
-
-			isTesting = true;
-			testBtn.setDisabled(true);
-			testBtnEl?.addClass("is-testing");
-			testBtn.setIcon("loader");
-			updateTestStatus(tr("model.keyTesting"), "pending");
-
-			const controller = this.plugin.createController();
-			this.testController = controller;
-			const activeProfile = { ...this.plugin.activeModel };
-
-			try {
-				validateProfile(activeProfile);
-				if (keys.length === 1) {
-					const started = Date.now();
-					try {
-						const detected = await new ModelClient(activeProfile, new KeyPool([keys[0]])).detect(controller.signal);
-						const latency = Date.now() - started;
-						this.plugin.keyPool.record(keys[0], "healthy", latency, 200);
-						const msg = tr("model.keyTestSuccessSingle", {
-							model: detected.model || activeProfile.model,
-							latency,
-						});
-						updateTestStatus(msg, "success");
-						new Notice(msg);
-					} catch (err) {
-						const failure = err instanceof ModelError ? err : new ModelError("network");
-						const status = failure.code === "http" ? classifyStatus(failure.status) : "unknown";
-						this.plugin.keyPool.record(keys[0], status, Date.now() - started, failure.status);
-						if (failure.code === "cancelled") return;
-						const msg = tr("model.keyTestFailed", { reason: this.plugin.errorText(failure) });
-						updateTestStatus(msg, "error");
-						new Notice(msg);
-					}
-				} else {
-					const served = await probeKeys(activeProfile, this.plugin.keyPool, controller.signal);
-					if (controller.signal.aborted) return;
-					const summary = this.plugin.keyPool.summary();
-					if (summary.healthy > 0) {
-						const model = served || activeProfile.model;
-						const msg = summary.healthy === summary.total
-							? tr("model.keyTestSuccessPool", {
-								healthy: summary.healthy,
-								total: summary.total,
-								model,
-								latency: summary.avgLatencyMs,
-							})
-							: tr("model.keyTestPartialPool", {
-								healthy: summary.healthy,
-								total: summary.total,
-								unavailable: summary.total - summary.healthy,
-								model,
-								latency: summary.avgLatencyMs,
-							});
-						updateTestStatus(msg, "success");
-						new Notice(msg);
-					} else {
-						const firstHttp = keys
-							.map(k => this.plugin.keyPool.state(k).lastStatus)
-							.find(code => code > 0);
-						const reason = firstHttp
-							? this.plugin.errorText(new ModelError("http", firstHttp))
-							: this.plugin.errorText(new ModelError("network"));
-						const msg = tr("model.keyTestFailedPool", { total: summary.total, reason });
-						updateTestStatus(msg, "error");
-						new Notice(msg);
-					}
-				}
-			} catch (err) {
-				if (controller.signal.aborted) return;
-				const msg = tr("model.keyTestFailed", { reason: this.plugin.errorText(err) });
-				updateTestStatus(msg, "error");
-				new Notice(msg);
-			} finally {
-				this.plugin.releaseController(controller);
-				if (this.testController === controller) this.testController = null;
-				isTesting = false;
-				testBtn.setDisabled(false);
-				testBtnEl?.removeClass("is-testing");
-				testBtn.setIcon("plug-zap");
-			}
-		};
+		let clearModelStatus = () => {};
 
 		keySetting
 			.addText(text => {
@@ -287,7 +178,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 						this.plugin.settings.apiKeys[this.plugin.settings.provider] = parsed;
 						this.saveSoon();
 						updateCountHint(parsed.length);
-						updateTestStatus("");
+						clearModelStatus();
 						if (batchTextarea) batchTextarea.value = parsed.join("\n");
 						updateBatchCount(parsed.length);
 					});
@@ -305,7 +196,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 								if (batchTextarea) batchTextarea.value = merged.join("\n");
 								await this.setPoolKeys(merged);
 								updateCountHint(merged.length);
-								updateTestStatus("");
+								clearModelStatus();
 								updateBatchCount(merged.length);
 								new Notice(tr("model.keyClipboardImported", { count: incoming.length, total: merged.length }));
 							})();
@@ -341,20 +232,9 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 							batchBtnEl?.removeClass("is-active");
 						}
 					});
-			})
-			.addExtraButton(button => {
-				testBtn = button;
-				testBtnEl = button.extraSettingsEl ?? (button as unknown as { el?: HTMLElement }).el;
-				testBtnEl?.addClass("jev-key-test-btn");
-				button
-					.setIcon("plug-zap")
-					.setTooltip(tr("model.keyTestButton"))
-					.onClick(() => {
-						void runConnectionTest();
-					});
 			});
 
-		// Expandable batch container
+		// Expandable batch container directly under API Key
 		batchContainer = panel.createDiv({ cls: "jev-key-batch-container is-hidden" });
 
 		const batchHeader = batchContainer.createDiv({ cls: "jev-key-batch-header" });
@@ -377,7 +257,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 			this.saveSoon();
 			keyInput.value = parsed.join(", ");
 			updateCountHint(parsed.length);
-			updateTestStatus("");
+			clearModelStatus();
 			updateBatchCount(parsed.length);
 		});
 
@@ -405,7 +285,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 				await this.setPoolKeys(merged);
 				keyInput.value = merged.join(", ");
 				updateCountHint(merged.length);
-				updateTestStatus("");
+				clearModelStatus();
 				updateBatchCount(merged.length);
 				new Notice(tr("model.keyClipboardImported", { count: incoming.length, total: merged.length }));
 			} catch {
@@ -440,7 +320,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 			await this.setPoolKeys([]);
 			keyInput.value = "";
 			updateCountHint(0);
-			updateTestStatus("");
+			clearModelStatus();
 			updateBatchCount(0);
 		};
 
@@ -453,6 +333,404 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 			batchContainer.addClass("is-hidden");
 			batchBtnEl?.removeClass("is-active");
 		};
+
+		// 3. Model ID (Combobox: dropdown + custom input saved on Enter, Refresh button, and Test Connection button)
+		const defaultModel = PROVIDERS[activeProvider]?.model || "jev-latest";
+		const savedCatalog = this.plugin.settings.modelCatalog?.[activeProvider];
+		let catalogModels: CatalogModel[] = Array.isArray(savedCatalog) && savedCatalog.length
+			? savedCatalog.map(item => ({ ...item }))
+			: [{ id: defaultModel }];
+
+		const modelSetting = new Setting(panel).setName(tr("model.id"));
+		const modelStatusEl = modelSetting.descEl.createDiv({ cls: "jev-key-test-status is-hidden" });
+		const updateModelStatus = (text: string, state?: "pending" | "success" | "error") => {
+			modelStatusEl.removeClass("is-pending", "is-success", "is-error");
+			if (!text) {
+				modelStatusEl.setText("");
+				modelStatusEl.addClass("is-hidden");
+				modelSetting.descEl.addClass("is-hidden");
+			} else {
+				modelStatusEl.setText(text);
+				modelStatusEl.removeClass("is-hidden");
+				if (state) modelStatusEl.addClass(`is-${state}`);
+				modelSetting.descEl.removeClass("is-hidden");
+			}
+		};
+		clearModelStatus = () => updateModelStatus("");
+		updateModelStatus("");
+
+		const combo = modelSetting.controlEl.createDiv({ cls: "jev-model-combo" });
+		const modelInput = combo.createEl("input", {
+			cls: "jev-model-input",
+			attr: {
+				type: "text",
+				placeholder: defaultModel,
+				spellcheck: "false",
+				autocomplete: "off",
+				role: "combobox",
+				"aria-autocomplete": "list",
+				"aria-expanded": "false",
+			},
+		});
+		modelInput.value = profile.model || defaultModel;
+
+		const chevronBtn = combo.createEl("button", {
+			cls: "jev-model-chevron",
+			attr: {
+				type: "button",
+				"aria-label": tr("model.selectToggle"),
+			},
+		});
+		setIcon(chevronBtn, "chevron-down");
+
+		const modelMenu = combo.createDiv({
+			cls: "jev-model-menu is-hidden",
+			attr: { role: "listbox" },
+		});
+
+		let isMenuOpen = false;
+		let highlightedIndex = -1;
+		let isRefreshing = false;
+		let isTesting = false;
+		let refreshBtn: ExtraButtonComponent;
+		let refreshBtnEl: HTMLElement | undefined;
+		let testBtn: ExtraButtonComponent;
+		let testBtnEl: HTMLElement | undefined;
+
+		const saveModelId = async (rawValue: string, notify = false) => {
+			const val = rawValue.trim() || defaultModel;
+			modelInput.value = val;
+			const changed = profile.model !== val;
+			profile.model = val;
+			const found = this.plugin.settings.models.find(m => m.id === this.plugin.settings.provider);
+			if (found) found.model = val;
+			if (changed) clearModelStatus();
+			this.flushSave();
+			await this.plugin.saveSettings();
+			if (notify) new Notice(tr("model.savedNotice", { model: val }));
+		};
+
+		const closeMenu = () => {
+			if (!isMenuOpen) return;
+			isMenuOpen = false;
+			highlightedIndex = -1;
+			modelMenu.addClass("is-hidden");
+			modelInput.setAttribute("aria-expanded", "false");
+			this.menuCleanup?.();
+			this.menuCleanup = null;
+		};
+
+		const renderMenuOptions = (filterText: string) => {
+			modelMenu.empty();
+			const query = filterText.trim().toLowerCase();
+			const options = query
+				? catalogModels.filter(item =>
+					item.id.toLowerCase().includes(query) ||
+					(item.name ? item.name.toLowerCase().includes(query) : false)
+				)
+				: catalogModels;
+
+			const currentVal = modelInput.value.trim();
+			highlightedIndex = -1;
+
+			options.forEach((item, index) => {
+				const btn = modelMenu.createEl("button", {
+					cls: `jev-model-option${item.id === currentVal ? " is-selected" : ""}`,
+					attr: { type: "button", role: "option", "data-model-id": item.id },
+				});
+				btn.createSpan({ cls: "jev-model-option-id", text: item.id });
+				if (item.id === currentVal && highlightedIndex === -1) {
+					highlightedIndex = index;
+				}
+				btn.addEventListener("mousedown", e => {
+					e.preventDefault();
+				});
+				btn.onclick = () => {
+					closeMenu();
+					void saveModelId(item.id, false);
+				};
+			});
+
+			const trimmed = filterText.trim();
+			const exactMatch = trimmed && catalogModels.some(item => item.id.toLowerCase() === trimmed.toLowerCase());
+			if (trimmed && !exactMatch) {
+				const customBtn = modelMenu.createEl("button", {
+					cls: "jev-model-option jev-model-option-custom",
+					attr: { type: "button", role: "option", "data-model-id": trimmed },
+				});
+				customBtn.createSpan({
+					cls: "jev-model-option-id",
+					text: tr("model.customUse", { model: trimmed }),
+				});
+				customBtn.addEventListener("mousedown", e => {
+					e.preventDefault();
+				});
+				customBtn.onclick = () => {
+					closeMenu();
+					void saveModelId(trimmed, true);
+				};
+			}
+		};
+
+		const openMenu = (filterText = "") => {
+			renderMenuOptions(filterText);
+			if (!modelMenu.childElementCount) return;
+			isMenuOpen = true;
+			modelMenu.removeClass("is-hidden");
+			modelInput.setAttribute("aria-expanded", "true");
+			if (!this.menuCleanup) {
+				const onDocClick = (event: MouseEvent) => {
+					if (!combo.contains(event.target as Node)) closeMenu();
+				};
+				document.addEventListener("click", onDocClick);
+				this.menuCleanup = () => document.removeEventListener("click", onDocClick);
+			}
+		};
+
+		const moveHighlight = (delta: number) => {
+			const items = Array.from(modelMenu.querySelectorAll<HTMLButtonElement>(".jev-model-option"));
+			if (!items.length) return;
+			highlightedIndex = highlightedIndex < 0
+				? (delta > 0 ? 0 : items.length - 1)
+				: (highlightedIndex + delta + items.length) % items.length;
+			items.forEach((el, idx) => {
+				const active = idx === highlightedIndex;
+				el.toggleClass("is-highlighted", active);
+				if (active) el.scrollIntoView({ block: "nearest" });
+			});
+		};
+
+		chevronBtn.onclick = event => {
+			event.stopPropagation();
+			if (isMenuOpen) {
+				closeMenu();
+			} else {
+				openMenu("");
+				modelInput.focus();
+			}
+		};
+
+		modelInput.addEventListener("click", event => {
+			event.stopPropagation();
+			if (!isMenuOpen) openMenu("");
+		});
+
+		modelInput.addEventListener("input", () => {
+			openMenu(modelInput.value);
+		});
+
+		modelInput.addEventListener("keydown", event => {
+			if (event.key === "ArrowDown") {
+				event.preventDefault();
+				if (!isMenuOpen) openMenu("");
+				moveHighlight(1);
+			} else if (event.key === "ArrowUp") {
+				event.preventDefault();
+				if (!isMenuOpen) openMenu("");
+				moveHighlight(-1);
+			} else if (event.key === "Escape") {
+				if (isMenuOpen) {
+					event.preventDefault();
+					closeMenu();
+				}
+			} else if (event.key === "Enter") {
+				event.preventDefault();
+				const items = Array.from(modelMenu.querySelectorAll<HTMLButtonElement>(".jev-model-option"));
+				const chosen = isMenuOpen && highlightedIndex >= 0 ? items[highlightedIndex]?.dataset.modelId : undefined;
+				closeMenu();
+				void saveModelId(chosen ?? modelInput.value, true);
+			}
+		});
+
+		modelInput.addEventListener("blur", () => {
+			const val = modelInput.value.trim();
+			if (val && val !== profile.model) {
+				void saveModelId(val, false);
+			} else if (!val) {
+				modelInput.value = profile.model || defaultModel;
+			}
+		});
+
+		const runCatalogRefresh = async () => {
+			if (isRefreshing) return;
+			this.flushSave();
+			this.plugin.syncActiveModel();
+			const keys = this.poolKeys();
+			if (!keys.length) {
+				const msg = tr("model.keyEmptyNotice");
+				updateModelStatus(msg, "error");
+				new Notice(msg);
+				return;
+			}
+
+			isRefreshing = true;
+			refreshBtn.setDisabled(true);
+			refreshBtnEl?.addClass("is-testing");
+			refreshBtn.setIcon("loader");
+
+			const controller = this.plugin.createController();
+			this.catalogController = controller;
+			const activeProfile = { ...this.plugin.activeModel };
+
+			try {
+				const models = await fetchDecisionModels(activeProfile, new KeyPool(keys), controller.signal);
+				if (controller.signal.aborted) return;
+				if (!models.length) {
+					const msg = tr("model.refreshEmpty");
+					updateModelStatus(msg, "error");
+					new Notice(msg);
+					return;
+				}
+				catalogModels = models;
+				this.plugin.settings.modelCatalog = {
+					...(this.plugin.settings.modelCatalog || {}),
+					[activeProvider]: models,
+				};
+				await this.plugin.saveSettings();
+				openMenu("");
+				const msg = tr("model.refreshSuccess", { count: models.length });
+				updateModelStatus(msg, "success");
+				new Notice(msg);
+			} catch (err) {
+				if (controller.signal.aborted) return;
+				const msg = tr("model.refreshFailed", { reason: this.plugin.errorText(err) });
+				updateModelStatus(msg, "error");
+				new Notice(msg);
+			} finally {
+				this.plugin.releaseController(controller);
+				if (this.catalogController === controller) this.catalogController = null;
+				isRefreshing = false;
+				refreshBtn.setDisabled(false);
+				refreshBtnEl?.removeClass("is-testing");
+				refreshBtn.setIcon("refresh-cw");
+			}
+		};
+
+		const runConnectionTest = async () => {
+			if (isTesting) return;
+			this.flushSave();
+			const pendingModel = modelInput.value.trim();
+			if (pendingModel && pendingModel !== profile.model) {
+				profile.model = pendingModel;
+				const found = this.plugin.settings.models.find(m => m.id === this.plugin.settings.provider);
+				if (found) found.model = pendingModel;
+				await this.plugin.saveSettings();
+			}
+			this.plugin.syncActiveModel();
+			this.plugin.syncKeyPool();
+			const keys = this.poolKeys();
+			if (!keys.length) {
+				const msg = tr("model.keyEmptyNotice");
+				updateModelStatus(msg, "error");
+				new Notice(msg);
+				return;
+			}
+
+			isTesting = true;
+			testBtn.setDisabled(true);
+			testBtnEl?.addClass("is-testing");
+			testBtn.setIcon("loader");
+			updateModelStatus(tr("model.keyTesting"), "pending");
+
+			const controller = this.plugin.createController();
+			this.testController = controller;
+			const activeProfile = { ...this.plugin.activeModel };
+
+			try {
+				validateProfile(activeProfile);
+				if (keys.length === 1) {
+					const started = Date.now();
+					try {
+						const detected = await new ModelClient(activeProfile, new KeyPool([keys[0]])).detect(controller.signal);
+						const latency = Date.now() - started;
+						this.plugin.keyPool.record(keys[0], "healthy", latency, 200);
+						const msg = tr("model.keyTestSuccessSingle", {
+							model: detected.model || activeProfile.model,
+							latency,
+						});
+						updateModelStatus(msg, "success");
+						new Notice(msg);
+					} catch (err) {
+						const failure = err instanceof ModelError ? err : new ModelError("network");
+						const status = failure.code === "http" ? classifyStatus(failure.status) : "unknown";
+						this.plugin.keyPool.record(keys[0], status, Date.now() - started, failure.status);
+						if (failure.code === "cancelled") return;
+						const msg = tr("model.keyTestFailed", { reason: this.plugin.errorText(failure) });
+						updateModelStatus(msg, "error");
+						new Notice(msg);
+					}
+				} else {
+					const served = await probeKeys(activeProfile, this.plugin.keyPool, controller.signal);
+					if (controller.signal.aborted) return;
+					const summary = this.plugin.keyPool.summary();
+					if (summary.healthy > 0) {
+						const model = served || activeProfile.model;
+						const msg = summary.healthy === summary.total
+							? tr("model.keyTestSuccessPool", {
+								healthy: summary.healthy,
+								total: summary.total,
+								model,
+								latency: summary.avgLatencyMs,
+							})
+							: tr("model.keyTestPartialPool", {
+								healthy: summary.healthy,
+								total: summary.total,
+								unavailable: summary.total - summary.healthy,
+								model,
+								latency: summary.avgLatencyMs,
+							});
+						updateModelStatus(msg, "success");
+						new Notice(msg);
+					} else {
+						const firstHttp = keys
+							.map(k => this.plugin.keyPool.state(k).lastStatus)
+							.find(code => code > 0);
+						const reason = firstHttp
+							? this.plugin.errorText(new ModelError("http", firstHttp))
+							: this.plugin.errorText(new ModelError("network"));
+						const msg = tr("model.keyTestFailedPool", { total: summary.total, reason });
+						updateModelStatus(msg, "error");
+						new Notice(msg);
+					}
+				}
+			} catch (err) {
+				if (controller.signal.aborted) return;
+				const msg = tr("model.keyTestFailed", { reason: this.plugin.errorText(err) });
+				updateModelStatus(msg, "error");
+				new Notice(msg);
+			} finally {
+				this.plugin.releaseController(controller);
+				if (this.testController === controller) this.testController = null;
+				isTesting = false;
+				testBtn.setDisabled(false);
+				testBtnEl?.removeClass("is-testing");
+				testBtn.setIcon("plug-zap");
+			}
+		};
+
+		modelSetting
+			.addExtraButton(button => {
+				refreshBtn = button;
+				refreshBtnEl = button.extraSettingsEl ?? (button as unknown as { el?: HTMLElement }).el;
+				refreshBtnEl?.addClass("jev-key-test-btn");
+				button
+					.setIcon("refresh-cw")
+					.setTooltip(tr("model.refreshButton"))
+					.onClick(() => {
+						void runCatalogRefresh();
+					});
+			})
+			.addExtraButton(button => {
+				testBtn = button;
+				testBtnEl = button.extraSettingsEl ?? (button as unknown as { el?: HTMLElement }).el;
+				testBtnEl?.addClass("jev-key-test-btn");
+				button
+					.setIcon("plug-zap")
+					.setTooltip(tr("model.keyTestButton"))
+					.onClick(() => {
+						void runConnectionTest();
+					});
+			});
 
 		panel.querySelectorAll<HTMLElement>(".setting-item").forEach(row => {
 			const label = row.querySelector(".setting-item-name")?.textContent;
@@ -497,6 +775,8 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 	display(): void {
 		this.flushSave();
 		this.abortTest();
+		this.abortCatalogFetch();
+		this.closeModelMenus();
 		const scrollSnapshots = this.getScrollSnapshots();
 		const { containerEl } = this;
 		containerEl.empty();
@@ -523,32 +803,53 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 				});
 				dropdown.setValue(lang).onChange(async (value) => {
 					this.plugin.settings.language = value as Language;
+					this.plugin.syncDefaultPromptLanguage();
 					await this.plugin.saveSettings();
 					this.display();
 				});
 			});
 
-		// Threshold Setting with real-time percentage badge
+		// Threshold Setting with Obsidian native slider and percentage badge on the right
 		const thresholdSetting = new Setting(containerEl)
 			.setName(t(lang, "settings.threshold.name"));
+		thresholdSetting.settingEl.addClass("jev-threshold-setting");
 
-		const currentPct = Math.round(this.plugin.settings.confidenceThreshold * 100);
-		const badgeEl = thresholdSetting.controlEl.createSpan({
-			cls: "jev-threshold-badge",
-			text: `${currentPct}%`,
+		const savedThreshold = Number(this.plugin.settings.confidenceThreshold);
+		const initialVal = Math.min(0.95, Math.max(0.1, Number.isFinite(savedThreshold) ? savedThreshold : 0.7));
+
+		let badgeEl: HTMLSpanElement | null = null;
+
+		thresholdSetting.addSlider((slider) => {
+			slider
+				.setLimits(0.1, 0.95, 0.01)
+				.setValue(initialVal)
+				.onChange((value) => {
+					const threshold = Math.round(value * 100) / 100;
+					this.plugin.settings.confidenceThreshold = threshold;
+					badgeEl?.setText(`${Math.round(threshold * 100)}%`);
+					this.saveSoon();
+				});
+			slider.setInstant?.(true);
+			(slider as unknown as { setDisplayFormat?: (format: (value: number) => string) => void }).setDisplayFormat?.(() => "");
+			const sliderEl = slider.sliderEl;
+			if (sliderEl) {
+				sliderEl.removeAttribute("aria-label");
+				sliderEl.removeAttribute("title");
+				const parent = sliderEl.parentElement;
+				if (parent) {
+					Array.from(parent.children).forEach((child) => {
+						if (child !== sliderEl && !child.contains(sliderEl)) {
+							(child as HTMLElement).addClass?.("is-hidden");
+						}
+					});
+				}
+			}
 		});
 
-		thresholdSetting.addSlider((slider) =>
-			slider
-				.setLimits(0.1, 0.95, 0.05)
-				.setValue(this.plugin.settings.confidenceThreshold)
-				.onChange((value) => {
-					this.plugin.settings.confidenceThreshold = value;
-					badgeEl.setText(`${Math.round(value * 100)}%`);
-					this.saveSoon();
-				})
-		);
-		thresholdSetting.controlEl.prepend(badgeEl);
+		badgeEl = thresholdSetting.controlEl.createSpan({
+			cls: "jev-threshold-badge",
+			text: `${Math.round(initialVal * 100)}%`,
+		});
 
 		this.renderModels(containerEl);
 
@@ -562,7 +863,7 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 					.setButtonText(t(lang, "settings.batch.button"))
 					.setCta()
 					.onClick(() => {
-						new BatchTagModal(this.app, this.plugin).open();
+						this.plugin.openBatchPanel();
 					})
 			);
 
@@ -598,13 +899,11 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		const totalTags = tags.length;
 
 		if (totalTags > 0) {
-			const enabledCount = tags.filter((tag) => tag.enabled).length;
-
-			// Toolbar with stats & bulk toggle buttons
+			// Toolbar with the tag count and the create action.
 			const toolbar = tagSection.createDiv({ cls: "jev-tag-toolbar" });
 			const statsEl = toolbar.createDiv({
 				cls: "jev-tag-stats",
-				text: t(lang, "settings.tagLibrary.stats", { total: totalTags, enabled: enabledCount }),
+				text: t(lang, "settings.tagLibrary.stats", { total: totalTags }),
 			});
 
 			const toolbarButtons = toolbar.createDiv({ cls: "jev-tag-toolbar-buttons" });
@@ -616,90 +915,34 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 				new TagModal(this.app, this.plugin, undefined, () => this.display()).open();
 			};
 
-			// The two bulk toggles are rare next to "new tag", so they share one
-			// menu instead of taking two permanent buttons on the toolbar.
-			const bulk = toolbarButtons.createDiv({ cls: "jev-tag-bulk" });
-			const bulkToggle = bulk.createEl("button", {
-				cls: "jev-tag-action-btn jev-tag-bulk-toggle",
-				attr: {
-					type: "button",
-					"aria-haspopup": "true",
-					"aria-expanded": "false",
-					"aria-label": t(lang, "settings.tagLibrary.bulkLabel"),
-					title: t(lang, "settings.tagLibrary.bulkLabel"),
-				},
-			});
-			setIcon(bulkToggle, "more-horizontal");
-			const bulkMenu = bulk.createDiv({ cls: "jev-tag-bulk-menu is-hidden" });
-			const applyBulk = async (enabled: boolean) => {
-				tags.forEach((tag) => (tag.enabled = enabled));
-				await this.plugin.saveSettings();
-				this.display();
-			};
-			for (const [key, enabled] of [["settings.tagLibrary.enableAll", true], ["settings.tagLibrary.disableAll", false]] as const) {
-				const item = bulkMenu.createEl("button", { cls: "jev-tag-bulk-item", text: t(lang, key), attr: { type: "button" } });
-				item.onclick = () => void applyBulk(enabled);
-			}
-			const closeBulk = () => {
-				bulkMenu.addClass("is-hidden");
-				bulkToggle.setAttribute("aria-expanded", "false");
-			};
-			bulkToggle.onclick = (event) => {
-				event.stopPropagation();
-				const opening = bulkMenu.hasClass("is-hidden");
-				document.querySelectorAll(".jev-tag-bulk-menu:not(.is-hidden)").forEach(menu => {
-					menu.addClass("is-hidden");
-					menu.parentElement?.querySelector(".jev-tag-bulk-toggle")?.setAttribute("aria-expanded", "false");
-				});
-				if (opening) {
-					bulkMenu.removeClass("is-hidden");
-					bulkToggle.setAttribute("aria-expanded", "true");
-					window.setTimeout(() => document.addEventListener("click", closeBulk, { once: true }), 0);
-				}
-			};
-
 			// Card Grid
+			const tagCounts = this.plugin.countNotesByTag();
 			const tagGrid = tagSection.createDiv({ cls: "jev-tag-library-grid" });
-			tags.forEach((tag, index) => {
-				const tagCard = tagGrid.createDiv({
-					cls: `jev-tag-card ${tag.enabled ? "is-enabled" : "is-disabled"}`,
-				});
+			tags.forEach((tag) => {
+				const tagCard = tagGrid.createDiv({ cls: "jev-tag-card" });
 
-				// Left: Tag pill with # symbol (clickable to edit)
-				const chip = tagCard.createDiv({ cls: "jev-tag-card-chip" });
+				// Left: tag pill with its note count. Clicking it lists those notes;
+				// editing stays on the pencil button.
+				const chip = tagCard.createDiv({
+					cls: "jev-tag-card-chip",
+					attr: {
+						"aria-label": t(lang, "settings.tagLibrary.viewNotesTooltip"),
+						title: t(lang, "settings.tagLibrary.viewNotesTooltip"),
+					},
+				});
 				chip.onclick = () => {
-					new TagModal(this.app, this.plugin, tag, () => this.display()).open();
+					new TagNotesModal(this.app, this.plugin, tag.name).open();
 				};
 				chip.createSpan({ cls: "jev-tag-hash", text: "#" });
 				const nameEl = chip.createSpan({ cls: "jev-tag-name", text: tag.name });
 				if (tag.instructions) {
 					nameEl.title = tag.instructions;
 				}
+				const noteCount = tagCounts.get(tagKey(tag.name)) ?? 0;
+				chip.createSpan({ cls: "jev-tag-count", text: `(${noteCount})` });
 
-				// Right: Enable toggle, Edit button, and Delete button.
-				const controls = tagCard.createDiv({ cls: "jev-tag-card-toggle" });
-				const toggle = controls.createEl("input", {
-					cls: "jev-tag-switch",
-					attr: {
-						type: "checkbox",
-						"aria-label": `${t(lang, "settings.tagLibrary.enableTooltip")}: #${tag.name}`,
-						title: t(lang, "settings.tagLibrary.enableTooltip"),
-					},
-				});
-				toggle.checked = tag.enabled;
-				toggle.onchange = () => {
-					const enabled = toggle.checked;
-					tags[index].enabled = enabled;
-					tagCard.toggleClass("is-enabled", enabled);
-					tagCard.toggleClass("is-disabled", !enabled);
-					this.saveSoon();
-
-					const updatedEnabled = tags.filter((item) => item.enabled).length;
-					statsEl.setText(
-						t(lang, "settings.tagLibrary.stats", { total: totalTags, enabled: updatedEnabled })
-					);
-				};
-
+				// Right: Edit button.
+				const controls = tagCard.createDiv({ cls: "jev-tag-card-actions" });
 				const editBtn = controls.createEl("button", {
 					cls: "jev-tag-edit clickable-icon",
 					attr: {
@@ -711,21 +954,6 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 				setIcon(editBtn, "pencil");
 				editBtn.onclick = () => {
 					new TagModal(this.app, this.plugin, tag, () => this.display()).open();
-				};
-
-				const remove = controls.createEl("button", {
-					cls: "jev-tag-delete clickable-icon",
-					attr: {
-						type: "button",
-						"aria-label": t(lang, "settings.tagLibrary.deleteTooltip"),
-						title: t(lang, "settings.tagLibrary.deleteTooltip"),
-					},
-				});
-				setIcon(remove, "trash-2");
-				remove.onclick = () => {
-					new DeleteTagConfirmModal(this.app, this.plugin, tag, () => {
-						this.display();
-					}).open();
 				};
 			});
 		} else {
@@ -753,74 +981,6 @@ export class JevTaggerSettingTab extends PluginSettingTab {
 		}
 
 		this.restoreScrollSnapshots(scrollSnapshots);
-	}
-}
-
-export class DeleteTagConfirmModal extends Modal {
-	tag: TagDefinition;
-	plugin: JevTaggerPlugin;
-	onDeleted: () => void;
-
-	constructor(app: App, plugin: JevTaggerPlugin, tag: TagDefinition, onDeleted: () => void) {
-		super(app);
-		this.plugin = plugin;
-		this.tag = tag;
-		this.onDeleted = onDeleted;
-	}
-
-	onOpen() {
-		const { contentEl } = this;
-		const lang = this.plugin.settings.language;
-
-		contentEl.createEl("h2", {
-			text: t(lang, "settings.tagLibrary.deleteConfirmTitle", { tag: this.tag.name }),
-		});
-
-		contentEl.createEl("p", {
-			text: t(lang, "settings.tagLibrary.deleteConfirmDesc", { tag: this.tag.name }),
-			cls: "setting-item-description",
-		});
-
-		const btnContainer = contentEl.createDiv({ cls: "modal-button-container" });
-
-		const cancelBtn = btnContainer.createEl("button", {
-			text: t(lang, "settings.tagLibrary.cancel"),
-		});
-		cancelBtn.onclick = () => this.close();
-
-		const confirmBtn = btnContainer.createEl("button", {
-			cls: "mod-warning",
-			text: t(lang, "settings.tagLibrary.deleteButton"),
-		});
-
-		confirmBtn.onclick = async () => {
-			confirmBtn.disabled = true;
-			confirmBtn.setText(t(lang, "settings.tagLibrary.deleting"));
-			try {
-				const result = await this.plugin.removeTagFromVault(this.tag.name);
-				new Notice(
-					t(lang, "settings.tagLibrary.deleteSuccess", {
-						tag: this.tag.name,
-						count: result.affectedNotes,
-					})
-				);
-				this.onDeleted();
-				this.close();
-			} catch (err: unknown) {
-				new Notice(
-					t(lang, "settings.tagLibrary.deleteFailed", {
-						error: err instanceof Error ? err.message : String(err),
-					})
-				);
-				confirmBtn.disabled = false;
-				confirmBtn.setText(t(lang, "settings.tagLibrary.deleteButton"));
-			}
-		};
-	}
-
-	onClose() {
-		const { contentEl } = this;
-		contentEl.empty();
 	}
 }
 

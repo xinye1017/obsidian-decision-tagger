@@ -40,7 +40,6 @@ const THRESHOLD = Number(arg('threshold') || process.env.DECISION_TAGGER_THRESHO
 const REQUEST_TIMEOUT_MS = Number(arg('timeout') || 60_000);
 
 const mask = (value) => (value ? `${value.slice(0, 6)}...${value.slice(-4)} (${value.length} chars)` : '<empty>');
-const enabledOf = (tags) => tags.filter((tag) => tag.enabled);
 const eligibleOf = (results) => results.filter((result) => result.isMatch && result.probability >= THRESHOLD);
 
 // Mirrors LEGACY_DEFAULT_TAG_RULES in src/main.ts (the rules shipped to users).
@@ -276,14 +275,14 @@ async function run() {
 	// Pin the detected model when the profile has none, mirroring the settings button.
 	if (!plugin.settings.models[0].model) plugin.settings.models[0].model = detected.model;
 
-	console.log(`\n3. Note classification (${NOTES.length} notes x ${enabledOf(plugin.settings.tags).length} tags)`);
+	console.log(`\n3. Note classification (${NOTES.length} notes x ${plugin.settings.tags.length} tags)`);
 	const quality = [];
 	for (const note of NOTES) {
 		const session = plugin.createEvaluationSession();
 		const startedAt = Date.now();
 		const results = await plugin.evaluateFile({ ...note, parent: { path: path.dirname(note.path) } }, session);
 		const elapsed = Date.now() - startedAt;
-		const tags = enabledOf(session.tags);
+		const tags = session.tags;
 
 		assert.equal(results.length, tags.length, `expected one decision per enabled tag for ${note.basename}`);
 		assert.deepEqual(results.map((result) => result.tagName).sort(), tags.map((tag) => tag.name).sort());
@@ -330,16 +329,17 @@ async function run() {
 	if (API_KEY) { assert.equal(first.headers.Authorization, `Bearer ${API_KEY}`); ok('Bearer authentication header present'); }
 	else ok('no Authorization header sent (keyless service)');
 
-	console.log('\n5. Disabled tags are excluded from the request');
+	console.log('\n5. Only the selected tags are requested');
 	const scoped = new api.PluginClass();
 	scoped.app = plugin.app;
-	scoped.settings = { ...plugin.settings, tags: plugin.settings.tags.map((tag) => (tag.name === '资讯' ? { ...tag, enabled: false } : { ...tag })) };
-	const scopedResults = await scoped.evaluateFile({ ...NOTES[0], parent: { path: '.' } }, scoped.createEvaluationSession());
+	scoped.settings = { ...plugin.settings };
+	const scopedTags = TAGS.filter((tag) => tag.name !== '资讯');
+	const scopedResults = await scoped.evaluateFile({ ...NOTES[0], parent: { path: '.' } }, scoped.createEvaluationSession(scopedTags));
 	assert.equal(scopedResults.length, TAGS.length - 1);
 	assert.ok(!scopedResults.some((result) => result.tagName === '资讯'));
 	const scopedQuestions = Object.keys(JSON.parse(calls.at(-1).body).questions);
 	assert.equal(scopedQuestions.includes('q_资讯'), false);
-	ok(`3 enabled tags requested: ${scopedQuestions.join(', ')}`);
+	ok(`3 selected tags requested: ${scopedQuestions.join(', ')}`);
 
 	console.log('\n6. Failures surface as ModelError without leaking the key');
 	const failing = load(async () => ({ status: 401, text: '{"error":{"message":"invalid key"}}', json: { error: { message: 'invalid key' } } }));
@@ -355,9 +355,9 @@ async function run() {
 	const rotating = new api.KeyPool(API_KEY ? [API_KEY, `${API_KEY}-second`] : []);
 	const rotationClient = new api.ModelClient({ ...profile, model: MODEL }, rotating);
 	const before = calls.length;
-	await rotationClient.evaluateNote({ title: 'Rotation A' }, enabledOf(TAGS));
+	await rotationClient.evaluateNote({ title: 'Rotation A' }, TAGS);
 	const firstKey = calls.at(-1);
-	await rotationClient.evaluateNote({ title: 'Rotation B' }, enabledOf(TAGS));
+	await rotationClient.evaluateNote({ title: 'Rotation B' }, TAGS);
 	const secondKey = calls.at(-1);
 	assert.equal(calls.length, before + 2, 'one request per evaluation, no retry on success');
 	if (API_KEY) {
@@ -368,7 +368,7 @@ async function run() {
 
 	if (!USE_MOCK && API_KEY) {
 		const failover = new api.KeyPool(['sk-definitely-not-valid', API_KEY]);
-		await new api.ModelClient({ ...profile, model: MODEL }, failover).evaluateNote({ title: 'Failover' }, enabledOf(TAGS));
+		await new api.ModelClient({ ...profile, model: MODEL }, failover).evaluateNote({ title: 'Failover' }, TAGS);
 		assert.equal(failover.state('sk-definitely-not-valid').status, 'invalid', 'the dead key is recorded and dropped from rotation');
 		assert.equal(failover.state(API_KEY).status, 'healthy', 'the live key served the request after the dead one was skipped');
 		ok(`failover left ${failover.summary().usable}/${failover.summary().total} keys usable (${Math.round(failover.summary().percent * 100)}%)`);

@@ -8,15 +8,16 @@ export type EvaluationStage = "reading" | "evaluating" | "writing" | "done";
  * repeating the same three stage labels in a separate track.
  */
 export class ProgressView {
+	readonly el: HTMLElement;
 	readonly status: HTMLElement;
 	private bar: HTMLProgressElement;
 	private percentage: HTMLElement;
 	constructor(container: HTMLElement, language: Language) {
-		const panel = container.createDiv({ cls: "jev-progress-panel" });
-		const heading = panel.createDiv({ cls: "jev-progress-heading" });
+		this.el = container.createDiv({ cls: "jev-progress-panel" });
+		const heading = this.el.createDiv({ cls: "jev-progress-heading" });
 		this.status = heading.createDiv({ cls: "jev-progress-status", attr: { role: "status", "aria-live": "polite", "aria-atomic": "true" } });
 		this.percentage = heading.createSpan({ cls: "jev-progress-percent" });
-		this.bar = panel.createEl("progress", { cls: "jev-native-progress", attr: { max: "100", value: "0", "aria-label": t(language, "progress.completed") } });
+		this.bar = this.el.createEl("progress", { cls: "jev-native-progress", attr: { max: "100", value: "0", "aria-label": t(language, "progress.completed") } });
 	}
 	update(completed: number, total: number) {
 		this.bar.value = total > 0 ? Math.floor(completed / total * 100) : 0;
