@@ -3,7 +3,7 @@
   "name": "Decision Tagger",
   "version": "1.0.3",
   "minAppVersion": "1.4.16",
-  "description": "Classify notes with TypeSafe or OpenRouter decision models, review tag suggestions, and follow batch tagging progress.",
+  "description": "Automatically classify your notes with decision models.",
   "author": "xinyeli",
   "authorUrl": "https://github.com/xinye1017",
   "fundingUrl": "https://github.com/xinye1017",

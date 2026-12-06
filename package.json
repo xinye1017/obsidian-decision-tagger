@@ -1,7 +1,7 @@
 {
   "name": "obsidian-decision-tagger",
   "version": "1.0.3",
-  "description": "Obsidian note classification with Jev and configurable API models",
+  "description": "Automatically classify your notes with decision models.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
