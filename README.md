@@ -15,9 +15,9 @@ Automatically classify your notes in Obsidian with decision models.
 - **Folder-Scoped & Vault-Wide Batch Classification**
   - **Target specific folders or the entire vault**: Classify your entire vault or drill down level by level to specific folders (e.g. `Inbox/`, `Projects/`, or `Readings/`).
   - **Interactive folder picker with note counts**: View real-time Markdown note counts at each directory level while automatically skipping hidden folders and template directories.
-  - **Choose tags per run**: Select which tags from your library to evaluate for each batch run, with one-click **Select all** and **Deselect all**.
-  - **Scan first, apply later**: Scanning only proposes additions in memory and never modifies notes. Existing tags stay untouched until you click **Apply tags** to write eligible tags.
-  - **Background scanning**: Click **Scan in background** after starting a scan to close the panel while scanning continues; reopen anytime to inspect progress, or click **View results** from the completion notice to review and apply.
+  - **Choose tags & view layout**: Pick which tags to evaluate per run via clickable cards showing live vault counts, and switch between list, 2-column, or 3-column (default) views; click the unframed threshold in the header to fine-tune at 1% precision.
+  - **Review diff & per-note approval**: Unchanged notes are hidden automatically; only notes with tag additions or removals appear with a clear before/after diff (`existing → + #tag score%`), per-note checkboxes, single-note **Apply**, and **Apply selected**.
+  - **Background scanning & ribbon shortcut**: Launch batch classification directly from the dedicated sidebar ribbon button, or click **Scan in background** to get a concise completion notice with **View results**.
 
 - **Multi-Key Parallel Classification Acceleration**
   - Configure multiple API keys per provider to automatically run concurrent workers (up to 8 parallel streams).
@@ -25,9 +25,8 @@ Automatically classify your notes in Obsidian with decision models.
   - **Automatic failover & cooldown**: Keys hitting rate limits (`429`) enter a cooldown and automatically resume afterward; unauthorized or exhausted keys (`401`/`402`/`403`) are rotated out safely.
 
 - **Real-Time Progress & Observability**
-  - Displays scan/apply progress bar, completion percentage, pending/applied tag counts, affected notes, and failure counts.
+  - Displays scan/apply progress bar, completion percentage, pending/applied tag counts, notes pending approval or updated, and failure counts (with a collapsible scan-error section when failures occur).
   - During parallel execution, shows active concurrency and notes currently in flight.
-  - Keeps a scrollable log of the 100 most recent entries (suggested additions with confidence scores, top confidence on unchanged notes, applied tags, and errors) with safe cancellation at any point.
 
 - **Interactive Single-Note Classification**
   - Trigger via command palette, ribbon icon, or file context menu (**Classify Note**).
@@ -103,7 +102,7 @@ Open **Settings → Decision Tagger**:
 ```sh
 npm install          # Install dependencies
 npm run check        # Run TypeScript type check
-npm test             # Run unit test suite (73 tests)
+npm test             # Run unit test suite (82 tests)
 npm run build        # Build production bundle and deploy to local vault if configured
 npm run preview      # Launch local UI preview server at http://127.0.0.1:4178
 npm run live         # Optional integration check against a live decision endpoint

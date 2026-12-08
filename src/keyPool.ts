@@ -137,25 +137,29 @@ export class KeyPool {
 	 * requests so parallel workers distribute load evenly across accounts.
 	 */
 	take(): string | undefined {
-		const selectableKeys: { key: string; index: number; active: number }[] = [];
-		for (let step = 0; step < this.keys.length; step++) {
-			const index = (this.cursor + step) % this.keys.length;
+		const len = this.keys.length;
+		if (!len) return undefined;
+		const now = this.clock();
+		let chosenKey: string | undefined;
+		let chosenIndex = -1;
+		let minActive = Infinity;
+		for (let step = 0; step < len; step++) {
+			const index = (this.cursor + step) % len;
 			const key = this.keys[index];
-			if (this.selectable(key)) {
-				selectableKeys.push({ key, index, active: this.activeCount(key) });
+			const state = this.states.get(key);
+			if (!state || state.cooldownUntil > now || PERMANENT.includes(state.status)) continue;
+			const active = this.inFlight.get(key) ?? 0;
+			if (active < minActive) {
+				minActive = active;
+				chosenKey = key;
+				chosenIndex = index;
+				if (active === 0) break;
 			}
 		}
-		if (!selectableKeys.length) return undefined;
-
-		let minActive = selectableKeys[0].active;
-		for (const item of selectableKeys) {
-			if (item.active < minActive) minActive = item.active;
-		}
-
-		const chosen = selectableKeys.find(item => item.active === minActive)!;
-		this.cursor = (chosen.index + 1) % this.keys.length;
-		this.acquire(chosen.key);
-		return chosen.key;
+		if (!chosenKey) return undefined;
+		this.cursor = (chosenIndex + 1) % len;
+		this.acquire(chosenKey);
+		return chosenKey;
 	}
 
 	record(key: string, status: KeyStatus, latencyMs = 0, httpStatus = 0): void {

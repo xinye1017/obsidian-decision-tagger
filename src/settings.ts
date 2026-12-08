@@ -12,6 +12,8 @@ import { tagKey } from "./tags";
 /** Typing and dragging both fire onChange per keystroke or per pixel. */
 const SAVE_DEBOUNCE_MS = 300;
 
+export type BatchTagLayout = "list" | "grid-2" | "grid-3";
+
 export interface JevTaggerSettings {
 	provider: ModelProvider;
 	/** One key per account, rotated round-robin. */
@@ -23,6 +25,7 @@ export interface JevTaggerSettings {
 	confidenceThreshold: number;
 	/** Whether opening the single-note panel starts classification immediately. */
 	autoStartClassification: boolean;
+	batchTagLayout?: BatchTagLayout;
 	tags: TagDefinition[];
 }
 
@@ -41,6 +44,7 @@ export const DEFAULT_SETTINGS: JevTaggerSettings = {
 	language: "zh",
 	confidenceThreshold: 0.70,
 	autoStartClassification: true,
+	batchTagLayout: "grid-3",
 	tags: [],
 };
 

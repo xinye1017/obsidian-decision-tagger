@@ -380,14 +380,23 @@ export class ModelClient {
 	 * spliced into each request body.
 	 */
 	private questionsCache: { key: string; json: string } | null = null;
+	private resolvedUrl: string | null = null;
 	/** An empty pool sends unauthenticated requests, which keyless local services accept. */
 	constructor(profile: ModelProfile, pool: KeyPool = new KeyPool()) {
 		this.profile = { ...profile };
 		this.pool = pool;
 	}
 
+	private endpointUrl(): string {
+		if (!this.resolvedUrl) {
+			validateProfile(this.profile);
+			this.resolvedUrl = resolveEndpoint(this.profile);
+		}
+		return this.resolvedUrl;
+	}
+
 	// requestUrl cannot abort its transport. Cancellation/timeout discard late responses.
-	private sendOnce(body: string, key: string | null, signal?: AbortSignal): Promise<DecisionResponse> {
+	private sendOnce(url: string, body: string, key: string | null, signal?: AbortSignal): Promise<DecisionResponse> {
 		return new Promise<DecisionResponse>((resolve, reject) => {
 			let settled = false;
 			const timer = window.setTimeout(() => finish(new ModelError("timeout")), 60_000);
@@ -403,7 +412,7 @@ export class ModelClient {
 			Promise.resolve().then(() => {
 				if (signal?.aborted) throw new ModelError("cancelled");
 				return requestUrl({
-					url: resolveEndpoint(this.profile), method: "POST", throw: false,
+					url, method: "POST", throw: false,
 					headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
 					body,
 				});
@@ -421,7 +430,7 @@ export class ModelClient {
 	 * rate limited, exhausted or dead account cannot block the pool.
 	 */
 	private async post(body: string, signal?: AbortSignal): Promise<DecisionResponse> {
-		validateProfile(this.profile);
+		const url = this.endpointUrl();
 		if (signal?.aborted) throw new ModelError("cancelled");
 		const anonymous = this.pool.size === 0;
 		const attempts = anonymous ? 1 : this.pool.size;
@@ -431,7 +440,7 @@ export class ModelClient {
 			if (!anonymous && !key) break;
 			const started = Date.now();
 			try {
-				const data = await this.sendOnce(body, key, signal);
+				const data = await this.sendOnce(url, body, key, signal);
 				if (key) this.pool.record(key, "healthy", Date.now() - started, 200);
 				if (signal?.aborted) throw new ModelError("cancelled");
 				return data;

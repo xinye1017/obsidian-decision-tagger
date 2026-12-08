@@ -71,6 +71,9 @@ export default class JevTaggerPlugin extends Plugin {
 				new Notice(this.tr("notice.noActiveFile"));
 			}
 		});
+		this.addRibbonIcon("layers", this.tr("plugin.ribbonBatch"), () => {
+			this.openBatchPanel();
+		});
 
 		// Add Command: Open Suggestion Modal
 		this.addCommand({
@@ -458,29 +461,43 @@ export default class JevTaggerPlugin extends Plugin {
 
 		const added: string[] = [];
 		const removed: string[] = [];
-		const content = await this.app.vault.read(file);
-		const { frontmatter, body } = splitFrontmatter(content);
+		let current: string | null = null;
 
-		// 1. Inline tags in the body, which never touches the frontmatter block.
-		const nextBody = stripInlineTags(body, removals);
-		if (nextBody !== body) {
-			// Only the body changes here, so a note without a block must not gain
-			// an empty one: that would be a visible edit nobody asked for.
-			const next = frontmatter + nextBody;
-			if (next !== content) {
-				await this.app.vault.modify(file, next);
-				this.tagIndex?.changed();
-				for (const tag of removals) removed.push(tag);
+		if (removals.length > 0) {
+			current = await this.app.vault.read(file);
+			const { frontmatter, body } = splitFrontmatter(current);
+			// 1. Inline tags in the body, which never touches the frontmatter block.
+			const nextBody = stripInlineTags(body, removals);
+			if (nextBody !== body) {
+				// Only the body changes here, so a note without a block must not gain
+				// an empty one: that would be a visible edit nobody asked for.
+				const next = frontmatter + nextBody;
+				if (next !== current) {
+					await this.app.vault.modify(file, next);
+					this.tagIndex?.changed();
+					current = next;
+					for (const tag of removals) removed.push(tag);
+				}
 			}
 		}
 
 		// 2. Frontmatter, in one transaction. A note without a block needs the
 		// empty block first, or processFrontMatter writes the properties as
 		// plain body text; a removal from a note without a block is skipped.
-		if (additions.length || (removals.length && hasFrontmatter(content))) {
-			const current = await this.app.vault.read(file);
-			const ready = additions.length ? withEmptyFrontmatter(current) : current;
-			if (ready !== current) await this.app.vault.modify(file, ready);
+		const needsFrontmatterEdit = additions.length > 0 || (removals.length > 0 && current !== null && hasFrontmatter(current));
+		if (needsFrontmatterEdit) {
+			if (additions.length > 0) {
+				if (current === null) {
+					const hasCachedFm = Boolean(this.app.metadataCache?.getFileCache?.(file)?.frontmatterPosition);
+					if (!hasCachedFm) {
+						current = await this.app.vault.read(file);
+					}
+				}
+				if (current !== null) {
+					const ready = withEmptyFrontmatter(current);
+					if (ready !== current) await this.app.vault.modify(file, ready);
+				}
+			}
 			await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
 				const written = this.writeFrontmatterTags(fm, additions, removals);
 				for (const tag of written.added) if (!added.includes(tag)) added.push(tag);

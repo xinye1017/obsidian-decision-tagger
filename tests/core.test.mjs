@@ -142,11 +142,9 @@ function batch(api, overrides = {}, paths = ['one.md', 'two.md']) {
  const modal = new api.BatchTagModal({ vault: { getMarkdownFiles: () => files } }, plugin);
  modal.progress = { el: { addClass() {}, removeClass() {} }, status: element(), value: 0, stage() {}, update(n, total) { this.value = total ? Math.floor(n / total * 100) : 0; } };
  modal.metrics = [element(), element(), element()];
- for (const key of ['detail', 'thresholdLabel', 'currentFile', 'log', 'start', 'stop', 'applyBtn', 'backgroundBtn']) modal[key] = element();
+ for (const key of ['thresholdLabel', 'currentFile', 'start', 'stop', 'applyBtn', 'backgroundBtn']) modal[key] = element();
  modal.resultsSection = element();
- modal.logDetails = { open: false };
  modal.picker = { setDisabled() {} };
- modal.entries = []; modal.addLog = (message, state) => modal.entries.push({ message, state });
  return { modal, plugin };
 }
 test('batch progress advances only after completed processing and counts errors honestly', async () => {
@@ -220,24 +218,35 @@ test('multi-key batch runs parallel workers and distributes load across keys', a
  assert.equal(modal.modified, 6);
  assert.equal(maxInFlight, 3, 'runs 3 workers concurrently with 3 keys');
  assert.equal(modal.thresholdLabel.text, 'Confidence threshold 70%');
- assert.ok(modal.entries.some(entry => /3 parallel workers/.test(entry.message)), 'logs the worker count');
+ assert.equal(modal.scanned.length, 6);
 });
-test('batch log reports confidence while scanning and after applying', async () => {
+test('batch scan records existing tags, confidence probabilities and approval state', async () => {
  const api = load();
- const { modal } = batch(api, { evaluateFile: async () => [decision({ probability: .92 })] }, ['one.md']);
+ const { modal } = batch(api, {
+  readFileTags: async () => ['Existing'],
+  evaluateFile: async () => [decision({ probability: .92 })],
+ }, ['one.md']);
  await modal.scan();
- const suggested = modal.entries.find(entry => /Suggest adding/.test(entry.message));
- assert.match(suggested.message, /#AI 92%/);
+ assert.equal(modal.scanned.length, 1);
+ assert.deepEqual(plain(modal.scanned[0].existing), ['Existing']);
+ assert.deepEqual(plain(modal.scanned[0].plan), { add: ['AI'], remove: [] });
+ assert.equal(modal.scanned[0].probabilities.get('ai'), .92);
+ assert.equal(modal.scanned[0].approved, true);
+ assert.equal(modal.scanned[0].status, 'pending');
  await modal.applyScanned();
- const added = modal.entries.find(entry => /Added/.test(entry.message));
- assert.match(added.message, /#AI 92%/);
+ assert.equal(modal.scanned[0].status, 'applied');
+ assert.equal(modal.added, 1);
 });
-test('batch log reports the top confidence when a note gains nothing', async () => {
+test('batch scan hides unchanged notes from the review list', async () => {
  const api = load();
- const { modal } = batch(api, { evaluateFile: async () => [decision({ probability: .48, isMatch: false })] }, ['one.md']);
+ const { modal } = batch(api, {
+  readFileTags: async () => ['Existing'],
+  evaluateFile: async () => [decision({ probability: .48, isMatch: false })],
+ }, ['one.md']);
  await modal.scan();
- const unchanged = modal.entries.find(entry => /Unchanged/.test(entry.message));
- assert.match(unchanged.message, /Top score 48%/);
+ assert.equal(modal.unchanged, 1);
+ assert.equal(modal.scanned.length, 0);
+ assert.equal(modal.modified, 0);
 });
 test('key pool balances concurrent in-flight requests across distinct accounts', async () => {
  const api = load();
@@ -751,7 +760,7 @@ test('one round reads the note once and writes the YAML once, whatever the tag c
  const written = await plugin.applyTagPlan({ path: 'note.md' }, { add: ['X', 'Y', 'Z'], remove: ['ML', 'CV'] });
  assert.deepEqual(plain(written), { added: ['X', 'Y', 'Z'], removed: ['ML', 'CV'], modified: true });
  assert.equal(transactions, 1, 'five tag changes share one frontmatter transaction');
- assert.equal(reads, 2, 'one read to plan the edit, one read processFrontMatter itself needs');
+ assert.equal(reads, 1, 'only one read is needed across inline strip and frontmatter prep');
  assert.equal(files['note.md'], '---\ntags:\n  - AI\n  - X\n  - Y\n  - Z\n---\nBody\n');
 });
 test('a plan that is already satisfied reads the note but writes nothing', async () => {
@@ -1115,4 +1124,223 @@ test('BatchTagModal syncTagSelection drops removed tags and auto-selects newly s
  plugin.settings.tags = [tag('Beta'), tag('Gamma')];
  modal.syncTagSelection();
  assert.deepEqual([...modal.selectedTags].sort(), ['gamma']);
+});
+
+test('batch scan hides unchanged notes and separates scan failures into failedEntries', async () => {
+ const api = load();
+ const { modal } = batch(api, {
+  readFileTags: async file => file.path === 'same.md' ? ['AI'] : ['Other'],
+  evaluateFile: async file => {
+   if (file.path === 'broken.md') throw new api.ModelError('response');
+   return [decision({ probability: .91 })];
+  },
+ }, ['same.md', 'changed.md', 'broken.md']);
+ await modal.scan();
+ assert.equal(modal.processed, 3);
+ assert.equal(modal.unchanged, 1);
+ assert.equal(modal.scanned.length, 1);
+ assert.equal(modal.scanned[0].file.path, 'changed.md');
+ assert.deepEqual(plain(modal.scanned[0].existing), ['Other']);
+ assert.deepEqual(plain(modal.scanned[0].plan.add), ['AI']);
+ assert.equal(modal.failedEntries.length, 1);
+ assert.equal(modal.failedEntries[0].file.path, 'broken.md');
+});
+
+test('batch applyScanned only writes approved entries and keeps skipped entries in the review list', async () => {
+ const api = load();
+ const writtenPaths = [];
+ const { modal } = batch(api, {
+  evaluateFile: async () => [decision({ probability: .88 })],
+  applyTagPlan: async (file, plan) => {
+   writtenPaths.push(file.path);
+   return { added: [...plan.add], removed: [...plan.remove], modified: true };
+  },
+ }, ['keep.md', 'skip.md']);
+ await modal.scan();
+ assert.equal(modal.scanned.length, 2);
+ modal.scanned[1].approved = false;
+ assert.equal(modal.approvedPendingEntries().length, 1);
+ await modal.applyScanned();
+ assert.deepEqual(writtenPaths, ['keep.md']);
+ assert.equal(modal.scanned[0].status, 'applied');
+ assert.equal(modal.scanned[1].status, 'pending');
+ assert.equal(modal.scanned[1].approved, false);
+ assert.equal(modal.pendingEntries().length, 1);
+});
+
+test('batch applyEntry applies a single note independently without touching other pending notes', async () => {
+ const api = load();
+ const writtenPaths = [];
+ const { modal } = batch(api, {
+  evaluateFile: async () => [decision({ probability: .95 })],
+  applyTagPlan: async (file, plan) => {
+   writtenPaths.push(file.path);
+   return { added: [...plan.add], removed: [...plan.remove], modified: true };
+  },
+ }, ['first.md', 'second.md']);
+ await modal.scan();
+ await modal.applyEntry(modal.scanned[1]);
+ assert.deepEqual(writtenPaths, ['second.md']);
+ assert.equal(modal.scanned[0].status, 'pending');
+ assert.equal(modal.scanned[0].approved, true);
+ assert.equal(modal.scanned[1].status, 'applied');
+ assert.equal(modal.scanned[1].approved, false);
+});
+
+test('onload registers separate ribbon icons for single-note and batch classification', async () => {
+ const api = load();
+ const plugin = new api.PluginClass();
+ const ribbons = [];
+ let batchOpened = 0;
+ plugin.loadData = async () => ({ language: 'zh', tags: [] });
+ plugin.saveData = async () => {};
+ plugin.addRibbonIcon = (icon, title, callback) => { ribbons.push({ icon, title, callback }); };
+ plugin.addCommand = () => {};
+ plugin.registerEvent = () => {};
+ plugin.addSettingTab = () => {};
+ plugin.openBatchPanel = () => { batchOpened++; };
+ plugin.app = {
+  vault: { getMarkdownFiles: () => [], on: () => ({}) },
+  metadataCache: { on: () => ({}) },
+  workspace: { on: () => ({}), getActiveFile: () => null },
+ };
+ await plugin.onload();
+ assert.deepEqual(ribbons.map(item => ({ icon: item.icon, title: item.title })), [
+  { icon: 'tags', title: '笔记分类' },
+  { icon: 'layers', title: '批量分类' },
+ ]);
+ ribbons[1].callback();
+ assert.equal(batchOpened, 1);
+});
+
+test('BatchTagModal defaults to grid-3 layout, persists layout changes, and clamps threshold updates', () => {
+ const api = load();
+ let saves = 0;
+ const { modal, plugin } = batch(api, { saveSettings: async () => { saves++; } });
+ assert.equal(modal.batchTagLayout(), 'grid-3');
+
+ modal.setBatchTagLayout('list');
+ assert.equal(plugin.settings.batchTagLayout, 'list');
+ assert.equal(modal.batchTagLayout(), 'list');
+ assert.equal(saves, 1);
+
+ modal.setBatchTagLayout('grid-2');
+ assert.equal(plugin.settings.batchTagLayout, 'grid-2');
+ assert.equal(saves, 2);
+
+ modal.setThreshold(0.02, false);
+ assert.equal(plugin.settings.confidenceThreshold, 0.1);
+ modal.setThreshold(0.99, false);
+ assert.equal(plugin.settings.confidenceThreshold, 0.95);
+ modal.setThreshold(0.75, false);
+ assert.equal(plugin.settings.confidenceThreshold, 0.75);
+});
+
+test('background scan emits concise notices for all four completion states in zh and en', async () => {
+ const api = load();
+ for (const [lang, expected] of [
+  ['zh', ['后台扫描完成：1 篇待审批', '后台扫描完成：1 篇待审批，1 篇失败', '后台扫描完成：1 篇失败', '后台扫描完成：无标签变更']],
+  ['en', ['Background scan done: 1 to review', 'Background scan done: 1 to review, 1 failed', 'Background scan done: 1 failed', 'Background scan done: no changes']],
+ ]) {
+  const { modal, plugin } = batch(api);
+  plugin.settings.language = lang;
+  modal.scanned = [{ file: { path: 'a.md', basename: 'a' }, existing: [], plan: { add: ['AI'], remove: [] }, probabilities: new Map(), approved: true, status: 'pending' }];
+  modal.failed = 0;
+  assert.equal(modal.formatBackgroundNotice(), expected[0]);
+  modal.failed = 1;
+  assert.equal(modal.formatBackgroundNotice(), expected[1]);
+  modal.scanned = [];
+  assert.equal(modal.formatBackgroundNotice(), expected[2]);
+  modal.failed = 0;
+  assert.equal(modal.formatBackgroundNotice(), expected[3]);
+ }
+});
+
+test('BatchTagModal appendNewReviewItems appends only newly scanned entries without rebuilding existing rows', () => {
+ const api = load();
+ const { modal } = batch(api);
+ const createMockNode = (cls = '') => {
+  const node = {
+   cls,
+   children: [],
+   classes: new Set(cls ? cls.split(/\s+/) : []),
+   scrollTop: 0,
+   textContent: '',
+   disabled: false,
+   checked: false,
+   style: {},
+   setText(v) { this.textContent = v; },
+   setAttribute() {},
+   addClass(c) { this.classes.add(c); },
+   removeClass(c) { this.classes.delete(c); },
+   toggleClass(c, active) { if (active) this.classes.add(c); else this.classes.delete(c); },
+   empty() { this.children = []; },
+   createDiv(opts = {}) { const c = createMockNode(typeof opts === 'string' ? opts : opts.cls || ''); if (opts?.text) c.textContent = opts.text; this.children.push(c); return c; },
+   createEl(_tag, opts = {}) { const c = createMockNode(opts.cls || ''); if (opts.text) c.textContent = opts.text; this.children.push(c); return c; },
+   createSpan(opts = {}) { const c = createMockNode(opts.cls || ''); if (opts.text) c.textContent = opts.text; this.children.push(c); return c; },
+  };
+  return node;
+ };
+ const listEl = createMockNode('jev-review-list');
+ modal.reviewListEl = listEl;
+ modal.renderedScannedCount = 0;
+ const e1 = { file: { path: 'a.md', basename: 'a' }, existing: [], plan: { add: ['AI'], remove: [] }, probabilities: new Map([['ai', 0.9]]), approved: true, status: 'pending' };
+ modal.scanned = [e1];
+ modal.appendNewReviewItems();
+ assert.equal(listEl.children.length, 1);
+ const firstRowRef = listEl.children[0];
+
+ const e2 = { file: { path: 'b.md', basename: 'b' }, existing: ['Old'], plan: { add: ['ML'], remove: [] }, probabilities: new Map([['ml', 0.85]]), approved: true, status: 'pending' };
+ modal.scanned.push(e2);
+ modal.appendNewReviewItems();
+ assert.equal(listEl.children.length, 2);
+ assert.strictEqual(listEl.children[0], firstRowRef, 'existing row node is preserved without full DOM rebuild');
+});
+
+test('applyTagPlan skips vault.read when adding tags to a note with cached frontmatterPosition', async () => {
+ const api = load();
+ const plugin = new api.PluginClass();
+ const files = { 'cached.md': '---\ntags:\n  - Existing\n---\nBody\n' };
+ const inner = vaultWith(files).app;
+ let reads = 0;
+ let transactions = 0;
+ plugin.app = {
+  vault: {
+   read: async file => { reads++; return inner.vault.read(file); },
+   modify: inner.vault.modify,
+  },
+  metadataCache: {
+   getFileCache: () => ({ frontmatterPosition: { start: { line: 0 }, end: { line: 3 } } }),
+  },
+  fileManager: {
+   processFrontMatter: async (file, fn) => { transactions++; return inner.fileManager.processFrontMatter(file, fn); },
+  },
+ };
+ const written = await plugin.applyTagPlan({ path: 'cached.md' }, { add: ['AI'], remove: [] });
+ assert.deepEqual(plain(written), { added: ['AI'], removed: [], modified: true });
+ assert.equal(reads, 0, 'no redundant vault.read when frontmatterPosition is already cached');
+ assert.equal(transactions, 1);
+ assert.equal(files['cached.md'], '---\ntags:\n  - Existing\n  - AI\n---\nBody\n');
+});
+
+test('KeyPool.take selects least-active healthy keys in round-robin order without breaking cooldowns', () => {
+ const { KeyPool } = load();
+ let now = 1000;
+ const pool = new KeyPool(['k1', 'k2', 'k3'], { cooldownMs: 5000, now: () => now });
+ assert.equal(pool.take(), 'k1');
+ assert.equal(pool.take(), 'k2');
+ assert.equal(pool.take(), 'k3');
+ assert.equal(pool.take(), 'k1');
+ pool.record('k2', 'limited', 0, 429);
+ pool.release('k2');
+ pool.release('k1');
+ pool.release('k1');
+ pool.release('k3');
+ // k1 and k3 have 0 active; k2 is in cooldown; cursor sits after k1 so k3 comes next
+ assert.equal(pool.take(), 'k3');
+ pool.release('k3');
+ now += 5001;
+ // k2 cooldown expired and now selectable again
+ assert.equal(pool.take(), 'k1');
+ assert.equal(pool.take(), 'k2');
 });
