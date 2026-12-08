@@ -7,10 +7,12 @@ const built = await build({ stdin: { contents: `export * from './src/modelClient
 const element = () => ({ text: '', setText(value) { this.text = value; }, empty() {}, title: '', disabled: false, addClass() {}, removeClass() {}, toggleClass() {}, removeAttribute() {} });
 function load(request = async () => ({ status: 200, json: {} }), timers = {}) {
  const module = { exports: {} };
- const obsidian = { requestUrl: request, Modal: class { constructor(app) { this.app = app; } }, Plugin: class {}, PluginSettingTab: class {}, Notice: class {}, TFile: class {}, TFolder: class {}, getAllTags: cache => cache.tags || [] };
+ const notices = [];
+ const obsidian = { requestUrl: request, Modal: class { constructor(app) { this.app = app; } }, Plugin: class {}, PluginSettingTab: class {}, Notice: class { constructor(message) { notices.push(message); } }, TFile: class {}, TFolder: class {}, getAllTags: cache => cache.tags || [] };
  const win = { setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame: (fn) => setTimeout(fn, 0), ...timers };
  win.window = win;
  vm.runInNewContext(built.outputFiles[0].text, { window: win, module, exports: module.exports, require: () => obsidian, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, console, ...timers });
+ module.exports.notices = notices;
  return module.exports;
 }
 /** The bundle runs in its own vm realm, so compare plain copies. */
@@ -988,4 +990,129 @@ test('batch prefetch stays bounded and cancellation discards prepared notes', as
  await pending;
  assert.equal(modal.processed, 0);
  assert.equal(modal.scanned.length, 0);
+});
+
+test('detectAndSyncVaultTags replaces stale tags, keeps custom rules, deduplicates case-insensitively and skips hidden/template paths', async () => {
+ const api = load();
+ const plugin = new api.PluginClass();
+ let saves = 0;
+ let invalidations = 0;
+ plugin.tagIndex = { changed: () => { invalidations++; } };
+ plugin.saveSettings = async () => { saves++; };
+ plugin.settings = {
+  language: 'zh',
+  tags: [
+   { name: 'old-tag', instructions: 'old', matchCriteria: 'old', otherCriteria: 'old' },
+   { name: '算法原理', instructions: '自定义问题', matchCriteria: '自定义匹配', otherCriteria: '自定义排除' },
+  ],
+ };
+ const files = [
+  { path: 'Notes/a.md', content: '' },
+  { path: 'Notes/b.md', content: '---\ntags:\n  - 工程实现\n---\n#工程实现 #Bad/Nested' },
+  { path: '.obsidian/skip.md', content: '' },
+  { path: 'Templates/skip.md', content: '' },
+  { path: '模板/skip.md', content: '' },
+ ];
+ const caches = {
+  'Notes/a.md': { tags: ['#算法原理', '#算法原理', '#AI日报'] },
+  'Notes/b.md': null,
+  '.obsidian/skip.md': { tags: ['#HiddenTag'] },
+  'Templates/skip.md': { tags: ['#TemplateTag'] },
+  '模板/skip.md': { tags: ['#TemplateTagZh'] },
+ };
+ plugin.app = {
+  vault: {
+   getMarkdownFiles: () => files,
+   read: async file => file.content,
+  },
+  metadataCache: {
+   getFileCache: file => caches[file.path] ?? null,
+  },
+ };
+
+ const res = await plugin.detectAndSyncVaultTags();
+ assert.deepEqual(plain(res), { added: 2, removed: 1, total: 3 });
+ assert.equal(saves, 1);
+ assert.equal(invalidations, 1);
+ assert.deepEqual(plain(plugin.settings.tags.map(t => t.name).sort()), ['AI日报', '工程实现', '算法原理'].sort());
+ const preserved = plugin.settings.tags.find(t => t.name === '算法原理');
+ assert.equal(preserved.instructions, '自定义问题');
+ assert.equal(preserved.matchCriteria, '自定义匹配');
+ assert.equal(preserved.otherCriteria, '自定义排除');
+ assert.equal(api.notices.at(-1), '标签库已更新：新增 2 个，移除 1 个。');
+ assert.ok(!api.notices.at(-1).includes('🏷'));
+});
+
+test('detectAndSyncVaultTags clears stale tags when vault becomes untagged and handles empty state cleanly', async () => {
+ const api = load();
+ const plugin = new api.PluginClass();
+ let saves = 0;
+ plugin.saveSettings = async () => { saves++; };
+ plugin.settings = {
+  language: 'en',
+  tags: [
+   { name: 'stale-a', instructions: 'a', matchCriteria: 'a', otherCriteria: 'a' },
+   { name: 'stale-b', instructions: 'b', matchCriteria: 'b', otherCriteria: 'b' },
+  ],
+ };
+ plugin.app = {
+  vault: { getMarkdownFiles: () => [{ path: 'Notes/empty.md' }] },
+  metadataCache: { getFileCache: () => ({ tags: [] }) },
+ };
+
+ const cleared = await plugin.detectAndSyncVaultTags();
+ assert.deepEqual(plain(cleared), { added: 0, removed: 2, total: 0 });
+ assert.equal(plugin.settings.tags.length, 0);
+ assert.equal(saves, 1);
+ assert.equal(api.notices.at(-1), 'Tag library updated: -2.');
+
+ const emptyAgain = await plugin.detectAndSyncVaultTags();
+ assert.deepEqual(plain(emptyAgain), { added: 0, removed: 0, total: 0 });
+ assert.equal(saves, 1);
+ assert.equal(api.notices.at(-1), 'No vault tags found.');
+});
+
+test('detectAndSyncVaultTags emits concise emoji-free notices for add-only and up-to-date states in both languages', async () => {
+ const api = load();
+ const plugin = new api.PluginClass();
+ let saves = 0;
+ plugin.saveSettings = async () => { saves++; };
+ plugin.settings = { language: 'zh', tags: [] };
+ plugin.app = {
+  vault: { getMarkdownFiles: () => [{ path: 'Notes/n1.md' }] },
+  metadataCache: { getFileCache: () => ({ tags: ['#界面设计'] }) },
+ };
+
+ const addedZh = await plugin.detectAndSyncVaultTags();
+ assert.deepEqual(plain(addedZh), { added: 1, removed: 0, total: 1 });
+ assert.equal(api.notices.at(-1), '标签库已更新：新增 1 个。');
+
+ const upToDateZh = await plugin.detectAndSyncVaultTags();
+ assert.deepEqual(plain(upToDateZh), { added: 0, removed: 0, total: 1 });
+ assert.equal(saves, 1);
+ assert.equal(api.notices.at(-1), '标签库已是最新。');
+
+ plugin.settings.language = 'en';
+ const upToDateEn = await plugin.detectAndSyncVaultTags();
+ assert.deepEqual(plain(upToDateEn), { added: 0, removed: 0, total: 1 });
+ assert.equal(api.notices.at(-1), 'Tag library is already up to date.');
+
+ plugin.app.metadataCache.getFileCache = () => ({ tags: ['#界面设计', '#工程实现'] });
+ const addedEn = await plugin.detectAndSyncVaultTags();
+ assert.deepEqual(plain(addedEn), { added: 1, removed: 0, total: 2 });
+ assert.equal(api.notices.at(-1), 'Tag library updated: +1.');
+ for (const msg of api.notices) assert.ok(!msg.includes('🏷'));
+});
+
+test('BatchTagModal syncTagSelection drops removed tags and auto-selects newly synced tags while keeping manual deselections', () => {
+ const api = load();
+ const { modal, plugin } = batch(api);
+ plugin.settings.tags = [tag('Alpha'), tag('Beta')];
+ modal.syncTagSelection();
+ assert.deepEqual([...modal.selectedTags].sort(), ['alpha', 'beta']);
+
+ modal.selectedTags.delete('beta');
+ plugin.settings.tags = [tag('Beta'), tag('Gamma')];
+ modal.syncTagSelection();
+ assert.deepEqual([...modal.selectedTags].sort(), ['gamma']);
 });

@@ -1,7 +1,7 @@
 {
   "id": "decision-tagger",
   "name": "Decision Tagger",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "minAppVersion": "1.4.16",
   "description": "Automatically classify your notes with decision models.",
   "author": "xinyeli",

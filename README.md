@@ -40,7 +40,7 @@ Automatically classify your notes in Obsidian with decision models.
   - **Built-in connection test**: Verify single keys or full key pools and inspect per-key health and latency directly in settings.
 
 - **Tag Library & Vault-Wide Sync**
-  - **Scan Vault Tags**: Import existing vault tags into your library in one click.
+  - **Scan Vault Tags**: Synchronize your library with tags currently used in your vault — adding new tags and removing stale ones that no longer exist while keeping custom rules for surviving tags.
   - **Per-tag note counts & note browser**: Each tag card displays its live note count (`#tag (N)`). Click any tag to open a list of matching notes and jump straight to any note.
   - **Advanced prompt rules**: Customize evaluation question, match criteria, and other criteria inside collapsible **Advanced settings** (with clickable help popovers), or leave blank for language-aware auto-generated prompts that update automatically when renaming tags.
   - **Vault-wide rename & delete**: Renaming or deleting a tag from the edit modal updates frontmatter and inline tags across all matching notes in your vault (with confirmation before deletion).
@@ -86,7 +86,7 @@ Open **Settings → Decision Tagger**:
    - Pick a model from the dropdown, click the refresh button to load decision models from the provider catalog, or type a custom model ID and press `Enter`.
    - Click the plug button next to Model ID to test key connectivity and latency.
 5. **Vault Actions & Tag Library**:
-   - Click **Scan Vault Tags** to import tags already used in your vault, **+ New Tag** to add rules, or **Open Batch Panel** to run a batch scan.
+   - Click **Scan Vault Tags** to synchronize your library with tags currently used in your vault, **+ New Tag** to add rules, or **Open Batch Panel** to run a batch scan.
 
 ---
 
@@ -103,7 +103,7 @@ Open **Settings → Decision Tagger**:
 ```sh
 npm install          # Install dependencies
 npm run check        # Run TypeScript type check
-npm test             # Run unit test suite (69 tests)
+npm test             # Run unit test suite (73 tests)
 npm run build        # Build production bundle and deploy to local vault if configured
 npm run preview      # Launch local UI preview server at http://127.0.0.1:4178
 npm run live         # Optional integration check against a live decision endpoint

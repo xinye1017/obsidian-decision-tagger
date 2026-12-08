@@ -3,10 +3,10 @@ import { NoteEvaluationResult, TagDefinition } from "./jevClient";
 import { ModelClient, ModelError, migrateModels, isEligible, ModelProfile, PROVIDERS } from "./modelClient";
 import { KeyPool, sameKeys } from "./keyPool";
 import { hasFrontmatter, splitFrontmatter, withEmptyFrontmatter } from "./frontmatter";
-import { inlineTags, parseFrontmatterTags, stripInlineTag, stripInlineTags, TagPlan, tagKey } from "./tags";
+import { inlineTags, normalizeTagName, parseFrontmatterTags, stripInlineTag, stripInlineTags, TagPlan, tagKey } from "./tags";
 import { DEFAULT_SETTINGS, JevTaggerSettings, JevTaggerSettingTab } from "./settings";
 import { TagSuggestModal } from "./tagSuggestModal";
-import { BatchTagModal } from "./batchTagModal";
+import { BatchTagModal, isScannablePath } from "./batchTagModal";
 import { TagModal } from "./tagModal";
 import { t, TranslationKey } from "./i18n";
 import { promptDefaults, renamedDefaultPrompts, translateDefaultPrompts } from "./tagPrompts";
@@ -666,51 +666,86 @@ export default class JevTaggerPlugin extends Plugin {
 	}
 
 	/**
-	 * Detects all tags present in the current Obsidian Vault using metadataCache
-	 * and syncs them into the plugin's tag library.
+	 * Scans scannable Markdown notes in the vault and synchronizes the plugin's
+	 * tag library so removed vault tags are dropped while existing custom rules
+	 * for surviving tags are preserved.
 	 */
-	public async detectAndSyncVaultTags(): Promise<{ added: number; total: number }> {
-		const allTagsMap: Record<string, number> = {};
-		for (const file of this.app.vault.getMarkdownFiles()) {
-			const cache = this.app.metadataCache.getFileCache(file);
-			for (const tag of cache ? getAllTags(cache) || [] : []) allTagsMap[tag] = (allTagsMap[tag] || 0) + 1;
+	public async detectAndSyncVaultTags(): Promise<{ added: number; removed: number; total: number }> {
+		const vaultTags = new Map<string, { name: string; count: number }>();
+		const files = this.app.vault.getMarkdownFiles();
+		for (const file of files) {
+			if (file.path && !isScannablePath(file.path)) continue;
+			const cache = this.app.metadataCache?.getFileCache ? this.app.metadataCache.getFileCache(file) : null;
+			const rawTags = cache
+				? (getAllTags(cache) || [])
+				: (typeof this.app.vault?.read === "function" ? await this.readFileTags(file) : []);
+			const seenInFile = new Set<string>();
+			for (const rawTag of rawTags) {
+				const name = normalizeTagName(String(rawTag));
+				if (!name || /\s|\//.test(name)) continue;
+				const key = tagKey(name);
+				if (!key || seenInFile.has(key)) continue;
+				seenInFile.add(key);
+				const entry = vaultTags.get(key);
+				if (entry) entry.count++;
+				else vaultTags.set(key, { name, count: 1 });
+			}
 		}
-		const tagKeys = Object.keys(allTagsMap);
 
-		if (tagKeys.length === 0) {
-			new Notice(this.tr("notice.noVaultTags"));
-			return { added: 0, total: 0 };
+		const existingByKey = new Map<string, TagDefinition>();
+		for (const tag of this.settings.tags) {
+			const key = tagKey(tag.name);
+			if (key && !existingByKey.has(key)) existingByKey.set(key, tag);
 		}
+
+		const sortedEntries = [...vaultTags.entries()]
+			.sort((a, b) => b[1].count - a[1].count || a[1].name.localeCompare(b[1].name));
 
 		let addedCount = 0;
-		const existingNames = new Set(this.settings.tags.map((t) => t.name));
-
-		// Sort by usage count desc
-		const sortedTags = tagKeys
-			.map((rawTag) => ({
-				name: rawTag.replace(/^#/, "").trim(),
-				count: allTagsMap[rawTag],
-			}))
-			.filter((t) => t.name.length > 0 && !t.name.includes("/"))
-			.sort((a, b) => b.count - a.count);
-
-		for (const t of sortedTags) {
-			if (!existingNames.has(t.name)) {
-				const defaults = promptDefaults(t.name, this.settings.language)!;
-				this.settings.tags.push({
-					name: t.name,
+		const nextTags: TagDefinition[] = [];
+		for (const [key, entry] of sortedEntries) {
+			const existing = existingByKey.get(key);
+			if (existing) {
+				nextTags.push(existing);
+			} else {
+				const defaults = promptDefaults(entry.name, this.settings.language)!;
+				nextTags.push({
+					name: entry.name,
 					instructions: defaults.instructions,
 					matchCriteria: defaults.matchCriteria,
 					otherCriteria: defaults.otherCriteria,
 				});
-				existingNames.add(t.name);
 				addedCount++;
 			}
 		}
 
-		await this.saveSettings();
-		new Notice(this.tr("notice.vaultTagsSynced", { total: sortedTags.length, added: addedCount }));
-		return { added: addedCount, total: sortedTags.length };
+		const removedCount = this.settings.tags.filter((t) => !vaultTags.has(tagKey(t.name))).length;
+		this.tagIndex?.changed();
+
+		if (nextTags.length === 0 && removedCount === 0) {
+			new Notice(this.tr("notice.noVaultTags"));
+			return { added: 0, removed: 0, total: 0 };
+		}
+
+		const changed =
+			addedCount > 0 ||
+			removedCount > 0 ||
+			nextTags.length !== this.settings.tags.length ||
+			nextTags.some((tag, i) => tag.name !== this.settings.tags[i]?.name);
+
+		this.settings.tags = nextTags;
+		if (changed) await this.saveSettings();
+
+		if (addedCount > 0 && removedCount > 0) {
+			new Notice(this.tr("notice.vaultTagsSynced", { added: addedCount, removed: removedCount }));
+		} else if (addedCount > 0) {
+			new Notice(this.tr("notice.vaultTagsAdded", { added: addedCount }));
+		} else if (removedCount > 0) {
+			new Notice(this.tr("notice.vaultTagsRemoved", { removed: removedCount }));
+		} else {
+			new Notice(this.tr("notice.vaultTagsUpToDate"));
+		}
+		return { added: addedCount, removed: removedCount, total: nextTags.length };
 	}
 
 	/**

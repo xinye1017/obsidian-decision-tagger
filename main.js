@@ -663,8 +663,11 @@ var translations = {
     "notice.tagsAlreadyExist": "\u76F8\u5173\u6807\u7B7E\u5747\u5DF2\u5B58\u5728\u4E8E\u7B14\u8BB0\u4E2D\u3002",
     "notice.autoApplyFailed": "\u81EA\u52A8\u6253\u6807\u5931\u8D25: {error}",
     "notice.applyAllSuccess": "\u5DF2\u6210\u529F\u6DFB\u52A0 {count} \u4E2A\u6807\u7B7E\u5230 Frontmatter\uFF01",
-    "notice.noVaultTags": "\u672A\u5728\u77E5\u8BC6\u5E93\u4E2D\u68C0\u6D4B\u5230\u5DF2\u6709\u6807\u7B7E\u3002",
-    "notice.vaultTagsSynced": "\u{1F3F7}\uFE0F \u6807\u7B7E\u5E93\u68C0\u6D4B\u5B8C\u6210\uFF01\u5171\u626B\u63CF\u5230 {total} \u4E2A\u5DF2\u6709\u6807\u7B7E\uFF0C\u81EA\u52A8\u65B0\u53D1\u73B0\u5E76\u540C\u6B65 {added} \u4E2A\u65B0\u6807\u7B7E\u81F3\u89C4\u5219\u5E93\uFF01",
+    "notice.noVaultTags": "\u672A\u68C0\u6D4B\u5230\u6807\u7B7E\u3002",
+    "notice.vaultTagsUpToDate": "\u6807\u7B7E\u5E93\u5DF2\u662F\u6700\u65B0\u3002",
+    "notice.vaultTagsAdded": "\u6807\u7B7E\u5E93\u5DF2\u66F4\u65B0\uFF1A\u65B0\u589E {added} \u4E2A\u3002",
+    "notice.vaultTagsRemoved": "\u6807\u7B7E\u5E93\u5DF2\u66F4\u65B0\uFF1A\u79FB\u9664 {removed} \u4E2A\u3002",
+    "notice.vaultTagsSynced": "\u6807\u7B7E\u5E93\u5DF2\u66F4\u65B0\uFF1A\u65B0\u589E {added} \u4E2A\uFF0C\u79FB\u9664 {removed} \u4E2A\u3002",
     "command.suggestTags": "\u4E3A\u5F53\u524D\u6D3B\u52A8\u7B14\u8BB0\u63A8\u8350\u6807\u7B7E (Suggest Tags for Active Note)",
     "command.autoApply": "\u4E00\u952E\u81EA\u52A8\u5E94\u7528\u9AD8\u7F6E\u4FE1\u6807\u7B7E\u5230\u5F53\u524D\u7B14\u8BB0 (Auto-apply Tags to Active Note)",
     "command.batchTagAll": "\u6279\u91CF\u626B\u63CF\u7B14\u8BB0\u5E76\u6DFB\u52A0\u9AD8\u7F6E\u4FE1\u6807\u7B7E (Batch Tag Notes)",
@@ -854,8 +857,11 @@ var translations = {
     "notice.tagsAlreadyExist": "All relevant tags already exist in this note.",
     "notice.autoApplyFailed": "Auto-tagging failed: {error}",
     "notice.applyAllSuccess": "Successfully added {count} tags to the frontmatter!",
-    "notice.noVaultTags": "No existing tags were detected in this vault.",
-    "notice.vaultTagsSynced": "\u{1F3F7}\uFE0F Tag library sync complete! Scanned {total} existing tags and discovered {added} new tags added to the rule library!",
+    "notice.noVaultTags": "No vault tags found.",
+    "notice.vaultTagsUpToDate": "Tag library is already up to date.",
+    "notice.vaultTagsAdded": "Tag library updated: +{added}.",
+    "notice.vaultTagsRemoved": "Tag library updated: -{removed}.",
+    "notice.vaultTagsSynced": "Tag library updated: +{added}, -{removed}.",
     "command.suggestTags": "Suggest tags for the active note",
     "command.autoApply": "Auto-apply tags to the active note",
     "command.batchTagAll": "Batch scan notes and add high-confidence tags",
@@ -2671,6 +2677,7 @@ var BatchTagModal = class extends import_obsidian8.Modal {
     this.isOpen = false;
     this.logEntries = [];
     this.selectedTags = /* @__PURE__ */ new Set();
+    this.knownTags = /* @__PURE__ */ new Set();
     this.selectionInitialized = false;
     this.metricLabels = [];
     this.counts = /* @__PURE__ */ new Map();
@@ -2760,15 +2767,20 @@ var BatchTagModal = class extends import_obsidian8.Modal {
   }
   syncTagSelection() {
     const names = this.plugin.settings.tags.map((tag) => tagKey(tag.name));
+    const present = new Set(names);
     if (!this.selectionInitialized) {
       this.selectedTags = new Set(names);
+      this.knownTags = present;
       this.selectionInitialized = true;
       return;
     }
-    const present = new Set(names);
     for (const key of [...this.selectedTags]) {
       if (!present.has(key)) this.selectedTags.delete(key);
     }
+    for (const key of names) {
+      if (!this.knownTags.has(key)) this.selectedTags.add(key);
+    }
+    this.knownTags = present;
   }
   selectedTagDefinitions() {
     return this.plugin.settings.tags.filter((tag) => this.selectedTags.has(tagKey(tag.name)));
@@ -3914,42 +3926,71 @@ var JevTaggerPlugin = class extends import_obsidian10.Plugin {
     return { affectedNotes, totalNotes: files.length };
   }
   /**
-   * Detects all tags present in the current Obsidian Vault using metadataCache
-   * and syncs them into the plugin's tag library.
+   * Scans scannable Markdown notes in the vault and synchronizes the plugin's
+   * tag library so removed vault tags are dropped while existing custom rules
+   * for surviving tags are preserved.
    */
   async detectAndSyncVaultTags() {
-    const allTagsMap = {};
-    for (const file of this.app.vault.getMarkdownFiles()) {
-      const cache = this.app.metadataCache.getFileCache(file);
-      for (const tag of cache ? (0, import_obsidian10.getAllTags)(cache) || [] : []) allTagsMap[tag] = (allTagsMap[tag] || 0) + 1;
+    const vaultTags = /* @__PURE__ */ new Map();
+    const files = this.app.vault.getMarkdownFiles();
+    for (const file of files) {
+      if (file.path && !isScannablePath(file.path)) continue;
+      const cache = this.app.metadataCache?.getFileCache ? this.app.metadataCache.getFileCache(file) : null;
+      const rawTags = cache ? (0, import_obsidian10.getAllTags)(cache) || [] : typeof this.app.vault?.read === "function" ? await this.readFileTags(file) : [];
+      const seenInFile = /* @__PURE__ */ new Set();
+      for (const rawTag of rawTags) {
+        const name = normalizeTagName(String(rawTag));
+        if (!name || /\s|\//.test(name)) continue;
+        const key = tagKey(name);
+        if (!key || seenInFile.has(key)) continue;
+        seenInFile.add(key);
+        const entry = vaultTags.get(key);
+        if (entry) entry.count++;
+        else vaultTags.set(key, { name, count: 1 });
+      }
     }
-    const tagKeys = Object.keys(allTagsMap);
-    if (tagKeys.length === 0) {
-      new import_obsidian10.Notice(this.tr("notice.noVaultTags"));
-      return { added: 0, total: 0 };
+    const existingByKey = /* @__PURE__ */ new Map();
+    for (const tag of this.settings.tags) {
+      const key = tagKey(tag.name);
+      if (key && !existingByKey.has(key)) existingByKey.set(key, tag);
     }
+    const sortedEntries = [...vaultTags.entries()].sort((a, b) => b[1].count - a[1].count || a[1].name.localeCompare(b[1].name));
     let addedCount = 0;
-    const existingNames = new Set(this.settings.tags.map((t2) => t2.name));
-    const sortedTags = tagKeys.map((rawTag) => ({
-      name: rawTag.replace(/^#/, "").trim(),
-      count: allTagsMap[rawTag]
-    })).filter((t2) => t2.name.length > 0 && !t2.name.includes("/")).sort((a, b) => b.count - a.count);
-    for (const t2 of sortedTags) {
-      if (!existingNames.has(t2.name)) {
-        const defaults = promptDefaults(t2.name, this.settings.language);
-        this.settings.tags.push({
-          name: t2.name,
+    const nextTags = [];
+    for (const [key, entry] of sortedEntries) {
+      const existing = existingByKey.get(key);
+      if (existing) {
+        nextTags.push(existing);
+      } else {
+        const defaults = promptDefaults(entry.name, this.settings.language);
+        nextTags.push({
+          name: entry.name,
           instructions: defaults.instructions,
           matchCriteria: defaults.matchCriteria,
           otherCriteria: defaults.otherCriteria
         });
-        existingNames.add(t2.name);
         addedCount++;
       }
     }
-    await this.saveSettings();
-    new import_obsidian10.Notice(this.tr("notice.vaultTagsSynced", { total: sortedTags.length, added: addedCount }));
-    return { added: addedCount, total: sortedTags.length };
+    const removedCount = this.settings.tags.filter((t2) => !vaultTags.has(tagKey(t2.name))).length;
+    this.tagIndex?.changed();
+    if (nextTags.length === 0 && removedCount === 0) {
+      new import_obsidian10.Notice(this.tr("notice.noVaultTags"));
+      return { added: 0, removed: 0, total: 0 };
+    }
+    const changed = addedCount > 0 || removedCount > 0 || nextTags.length !== this.settings.tags.length || nextTags.some((tag, i) => tag.name !== this.settings.tags[i]?.name);
+    this.settings.tags = nextTags;
+    if (changed) await this.saveSettings();
+    if (addedCount > 0 && removedCount > 0) {
+      new import_obsidian10.Notice(this.tr("notice.vaultTagsSynced", { added: addedCount, removed: removedCount }));
+    } else if (addedCount > 0) {
+      new import_obsidian10.Notice(this.tr("notice.vaultTagsAdded", { added: addedCount }));
+    } else if (removedCount > 0) {
+      new import_obsidian10.Notice(this.tr("notice.vaultTagsRemoved", { removed: removedCount }));
+    } else {
+      new import_obsidian10.Notice(this.tr("notice.vaultTagsUpToDate"));
+    }
+    return { added: addedCount, removed: removedCount, total: nextTags.length };
   }
   /**
    * Adds a new tag definition to settings

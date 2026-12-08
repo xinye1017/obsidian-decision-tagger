@@ -64,6 +64,7 @@ export class BatchTagModal extends Modal {
 	private isOpen = false;
 	private logEntries: { text: string; state: string }[] = [];
 	private selectedTags = new Set<string>();
+	private knownTags = new Set<string>();
 	private selectionInitialized = false;
 	private progress: ProgressView;
 	private metrics: HTMLElement[];
@@ -158,15 +159,20 @@ export class BatchTagModal extends Modal {
 
 	private syncTagSelection() {
 		const names = this.plugin.settings.tags.map(tag => tagKey(tag.name));
+		const present = new Set(names);
 		if (!this.selectionInitialized) {
 			this.selectedTags = new Set(names);
+			this.knownTags = present;
 			this.selectionInitialized = true;
 			return;
 		}
-		const present = new Set(names);
 		for (const key of [...this.selectedTags]) {
 			if (!present.has(key)) this.selectedTags.delete(key);
 		}
+		for (const key of names) {
+			if (!this.knownTags.has(key)) this.selectedTags.add(key);
+		}
+		this.knownTags = present;
 	}
 
 	private selectedTagDefinitions() {
