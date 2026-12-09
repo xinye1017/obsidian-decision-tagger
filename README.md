@@ -67,6 +67,8 @@ npm install
 npm run build
 ```
 
+To also copy the built `main.js`, `manifest.json`, and `styles.css` into a local vault's `.obsidian/plugins/decision-tagger/` directory, set `DECISION_TAGGER_VAULT_DIR` to that vault path (e.g. `DECISION_TAGGER_VAULT_DIR=D:/path/to/vault npm run build`); without it, the build only produces the artifacts.
+
 ---
 
 ## Configuration
@@ -102,8 +104,8 @@ Open **Settings → Decision Tagger**:
 ```sh
 npm install          # Install dependencies
 npm run check        # Run TypeScript type check
-npm test             # Run unit test suite (82 tests)
-npm run build        # Build production bundle and deploy to local vault if configured
+npm test             # Run unit test suite (90 tests)
+npm run build        # Build production bundle (set DECISION_TAGGER_VAULT_DIR to also deploy into a local vault)
 npm run preview      # Launch local UI preview server at http://127.0.0.1:4178
 npm run live         # Optional integration check against a live decision endpoint
 ```

@@ -65,6 +65,8 @@ npm install
 npm run build
 ```
 
+如需同时把构建出的 `main.js`、`manifest.json`、`styles.css` 拷入本地库的 `.obsidian/plugins/decision-tagger/` 目录，请将 `DECISION_TAGGER_VAULT_DIR` 设置为该库路径（例如 `DECISION_TAGGER_VAULT_DIR=D:/path/to/vault npm run build`）；未设置时只产出构建产物。
+
 ---
 
 ## 配置说明
@@ -99,8 +101,8 @@ npm run build
 ```sh
 npm install          # 安装依赖
 npm run check        # TypeScript 类型检查
-npm test             # 运行单元测试套件（共 82 项测试）
-npm run build        # 构建生产包（如配置了本地库路径则同步部署）
+npm test             # 运行单元测试套件（共 90 项测试）
+npm run build        # 构建生产包（设置 DECISION_TAGGER_VAULT_DIR 后同步部署到本地库）
 npm run preview      # 启动本地 UI 模拟预览服务（http://127.0.0.1:4178）
 npm run live         # 针对真实决策端点运行集成检查（可选）
 ```

@@ -1,6 +1,6 @@
 {
   "name": "obsidian-decision-tagger",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "description": "Automatically classify your notes with decision models.",
   "main": "main.js",
   "scripts": {

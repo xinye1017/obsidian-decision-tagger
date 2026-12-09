@@ -11,7 +11,6 @@ if you want to view the source, please visit the github repository
 `;
 
 const prod = process.argv[2] === "production";
-const vaultPluginDir = "D:/Data/Documents/lixinye/.obsidian/plugins/decision-tagger";
 
 const context = await esbuild.context({
 	banner: {
@@ -45,20 +44,19 @@ const context = await esbuild.context({
 
 if (prod) {
 	await context.rebuild();
-	// Copy to local Obsidian vault when running interactively on a configured host
-	const obsidianDir = "D:/Data/Documents/lixinye/.obsidian";
-	if (!process.env.CI && fs.existsSync(obsidianDir)) {
-		if (!fs.existsSync(vaultPluginDir)) {
-			fs.mkdirSync(vaultPluginDir, { recursive: true });
-		}
-		fs.copyFileSync("main.js", path.join(vaultPluginDir, "main.js"));
-		if (fs.existsSync("manifest.json")) {
-			fs.copyFileSync("manifest.json", path.join(vaultPluginDir, "manifest.json"));
-		}
-		if (fs.existsSync("styles.css")) {
-			fs.copyFileSync("styles.css", path.join(vaultPluginDir, "styles.css"));
+	// Deploy to a local vault only when one is explicitly configured via
+	// DECISION_TAGGER_VAULT_DIR and this is not a CI build; the env var is
+	// the only deployment path, so other machines just get the artifacts.
+	const vaultDir = process.env.DECISION_TAGGER_VAULT_DIR;
+	if (!process.env.CI && vaultDir) {
+		const vaultPluginDir = path.join(vaultDir, ".obsidian", "plugins", "decision-tagger");
+		fs.mkdirSync(vaultPluginDir, { recursive: true });
+		for (const file of ["main.js", "manifest.json", "styles.css"]) {
+			if (fs.existsSync(file)) fs.copyFileSync(file, path.join(vaultPluginDir, file));
 		}
 		console.log(`Successfully deployed plugin files to ${vaultPluginDir}`);
+	} else if (!process.env.CI) {
+		console.log("DECISION_TAGGER_VAULT_DIR is not set; built main.js, manifest.json and styles.css only.");
 	}
 	process.exit(0);
 } else {

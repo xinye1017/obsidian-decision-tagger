@@ -64,6 +64,8 @@ npm install
 npm run build
 ```
 
+ビルドした `main.js`、`manifest.json`、`styles.css` をローカルvaultの `.obsidian/plugins/decision-tagger/` にも配置したい場合は、`DECISION_TAGGER_VAULT_DIR` をそのvaultのパスに設定してください（例: `DECISION_TAGGER_VAULT_DIR=D:/path/to/vault npm run build`）。未設定時はビルド成果物のみが生成されます。
+
 ---
 
 ## 設定ガイド
@@ -98,8 +100,8 @@ npm run build
 ```sh
 npm install          # 依存関係のインストール
 npm run check        # TypeScript 型チェック
-npm test             # 単体テストの実行（全 82 テスト）
-npm run build        # 本番ビルド
+npm test             # 単体テストの実行（全 90 テスト）
+npm run build        # 本番ビルド（DECISION_TAGGER_VAULT_DIR 設定時にローカルvaultへ配置）
 npm run preview      # ローカル UI プレビューサーバー起動（http://127.0.0.1:4178）
 npm run live         # 実エンドポイントに対する結合チェック（任意）
 ```

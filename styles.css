@@ -252,7 +252,7 @@ button.jev-help-icon.is-pinned, .jev-help-icon.is-pinned { color: var(--text-acc
  .jev-tag-library-grid { grid-template-columns: 1fr; }
  .jev-progress-panel { padding: 10px 12px; }
  .jev-stat-card { padding: 0 7px; }
- .jev-batch-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 10px; }
+ .jev-batch-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 0; }
  .jev-stat-num { font-size: 17px; }
  .jev-tag-item { gap: 10px; }
  .jev-batch-tag-list.is-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
