@@ -2665,6 +2665,171 @@ var ScopePicker = class {
   }
 };
 
+// src/batchEngine.ts
+function errorCode(error) {
+  return error?.code ?? "";
+}
+function isCancelled(error) {
+  return errorCode(error) === "cancelled";
+}
+function isFatal(error) {
+  const code = errorCode(error);
+  if (code === "config" || code === "quota") return true;
+  const status = error?.status;
+  return code === "http" && typeof status === "number" && [401, 402, 403, 404, 429].includes(status);
+}
+var BatchEngine = class {
+  constructor(deps) {
+    this.deps = deps;
+  }
+  /** Evaluates notes and reports proposed changes; nothing is written. */
+  async scan(options) {
+    const { files, tags, onEntry, onFailure, onProgress } = options;
+    const concurrency = Math.max(1, Math.min(files.length || 1, options.concurrency || 1, 8));
+    let processed = 0;
+    let unchanged = 0;
+    let failures = 0;
+    if (!files.length) {
+      return { aborted: !!options.signal?.aborted, processed, unchanged, failures };
+    }
+    const controller = new AbortController();
+    const external = options.signal;
+    const linkAbort = () => controller.abort();
+    if (external) {
+      if (external.aborted) controller.abort();
+      else external.addEventListener("abort", linkAbort, { once: true });
+    }
+    const signal = controller.signal;
+    const activeFiles = /* @__PURE__ */ new Set();
+    const report = () => onProgress?.({ processed, total: files.length, activeFiles: [...activeFiles], unchanged });
+    const prepared = [];
+    const waiters = /* @__PURE__ */ new Set();
+    const pendingTasks = /* @__PURE__ */ new Set();
+    let nextReadIndex = 0;
+    let pendingReads = 0;
+    let readingComplete = false;
+    const notify = () => {
+      for (const wake of [...waiters]) wake();
+    };
+    const waitFor = (ready) => ready() ? Promise.resolve() : new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        waiters.delete(wake);
+        resolve();
+      };
+      const onAbort = () => finish();
+      const wake = () => {
+        if (ready()) finish();
+      };
+      waiters.add(wake);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const prepareNext = async () => {
+      if (signal.aborted || readingComplete || nextReadIndex >= files.length) return;
+      const file = files[nextReadIndex++];
+      if (!file) return;
+      pendingReads++;
+      try {
+        const value = await this.deps.prepare(file);
+        if (signal.aborted) return;
+        prepared.push({ file, prepared: value, hasError: false });
+      } catch (error) {
+        prepared.push({ file, error, hasError: true });
+      } finally {
+        pendingReads--;
+      }
+      notify();
+    };
+    const schedulePrefetch = () => {
+      if (signal.aborted || readingComplete) return;
+      while (prepared.length + pendingReads < concurrency * 2 && nextReadIndex < files.length) {
+        const task = prepareNext();
+        pendingTasks.add(task);
+        void task.finally(() => pendingTasks.delete(task));
+      }
+      if (nextReadIndex >= files.length && pendingReads === 0) {
+        readingComplete = true;
+        notify();
+      }
+    };
+    const runWorker = async () => {
+      while (!signal.aborted) {
+        await waitFor(() => signal.aborted || prepared.length > 0 || readingComplete);
+        if (signal.aborted || !prepared.length && readingComplete) break;
+        const item = prepared.shift();
+        if (!item) continue;
+        notify();
+        schedulePrefetch();
+        const { file } = item;
+        activeFiles.add(file.path);
+        report();
+        let finished = false;
+        try {
+          if (item.hasError) throw item.error;
+          const results = await this.deps.evaluate(item.prepared, tags, signal);
+          if (signal.aborted) break;
+          const built = await this.deps.buildPlan(file, results);
+          if (signal.aborted) break;
+          finished = true;
+          if (built.plan.add.length || built.plan.remove.length) {
+            onEntry?.({
+              file,
+              existing: built.existing,
+              plan: built.plan,
+              probabilities: built.probabilities,
+              approved: true,
+              status: "pending"
+            });
+          } else {
+            unchanged++;
+          }
+        } catch (error) {
+          if (isCancelled(error)) break;
+          failures++;
+          finished = true;
+          onFailure?.(file, this.deps.errorText(error));
+          if (isFatal(error)) controller.abort();
+        } finally {
+          activeFiles.delete(file.path);
+          if (finished) processed++;
+          report();
+        }
+      }
+    };
+    try {
+      schedulePrefetch();
+      await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+      while (pendingTasks.size) await Promise.all([...pendingTasks]);
+    } finally {
+      if (external) external.removeEventListener("abort", linkAbort);
+      waiters.clear();
+    }
+    return { aborted: signal.aborted, processed, unchanged, failures };
+  }
+  /** Applies the given entries in order, reporting each outcome; a failure never stops the rest. */
+  async applyEntries(entries, options = {}) {
+    const { signal, onEntry } = options;
+    for (const entry of entries) {
+      if (signal?.aborted) break;
+      try {
+        const written = await this.deps.apply(entry.file, entry.plan);
+        entry.status = "applied";
+        entry.approved = false;
+        entry.error = void 0;
+        onEntry?.(entry, written);
+      } catch (error) {
+        entry.status = "failed";
+        entry.error = this.deps.errorText(error);
+        onEntry?.(entry, void 0);
+      }
+    }
+    return { aborted: !!signal?.aborted };
+  }
+};
+
 // src/batchTagModal.ts
 function isScannablePath(path) {
   return !path.startsWith(".") && !path.includes("/.") && !path.includes("\\.") && !/templates|模板/i.test(path);
@@ -2723,6 +2888,19 @@ var BatchTagModal = class extends import_obsidian8.Modal {
     this.rootCount = 0;
     this.countsStale = true;
     this.refreshQueued = false;
+    this.engine = new BatchEngine({
+      prepare: async (file) => ({ file, state: await this.plugin.buildNoteState(file) }),
+      evaluate: async (prepared, _tags, signal) => this.plugin.evaluateFile(prepared.file, this.scanSession, signal, void 0, prepared.state),
+      buildPlan: async (file, results) => {
+        const probabilities = new Map(results.map((result) => [tagKey(result.tagName), result.probability]));
+        const eligible = results.filter((result) => isEligible(result, this.scanSession.threshold));
+        const existing = await this.plugin.readFileTags(file);
+        const plan = planTagChanges(existing, eligible.map((result) => result.tagName), /* @__PURE__ */ new Set(), false);
+        return { existing, plan, probabilities };
+      },
+      apply: (file, plan) => this.plugin.applyTagPlan(file, plan),
+      errorText: (error) => this.plugin.errorText(error)
+    });
     this.invalidateCounts = () => {
       this.countsStale = true;
     };
@@ -3356,6 +3534,25 @@ var BatchTagModal = class extends import_obsidian8.Modal {
       this.app.vault.on("rename", this.invalidateCounts)
     ];
   }
+  updateActiveFilesDisplay(activePaths, concurrency) {
+    if (this.closed) return;
+    if (activePaths.length === 0) {
+      this.currentFile.setText("");
+      this.currentFile.title = "";
+    } else if (concurrency === 1) {
+      const path = activePaths[0];
+      this.currentFile.setText(path);
+      this.currentFile.title = path;
+    } else {
+      const names = activePaths.map((p) => {
+        const parts = p.split("/");
+        return parts[parts.length - 1] || p;
+      });
+      this.currentFile.setText(this.tr("batch.activeParallel", { count: activePaths.length, names: names.join(", ") }));
+      this.currentFile.title = activePaths.join("\n");
+      this.progress.status.setText(this.tr("progress.evaluating"));
+    }
+  }
   cancel() {
     this.controller?.abort();
     this.stop.disabled = true;
@@ -3413,138 +3610,45 @@ var BatchTagModal = class extends import_obsidian8.Modal {
     this.progress.status.setText(this.tr("batch.scanningStatus", { processed: 0, total: files.length }));
     this.renderReview();
     this.renderErrors();
-    const activeFiles = /* @__PURE__ */ new Set();
-    const updateActiveFilesDisplay = () => {
-      if (this.closed) return;
-      if (activeFiles.size === 0) {
-        this.currentFile.setText("");
-        this.currentFile.title = "";
-      } else if (concurrency === 1) {
-        const path = Array.from(activeFiles)[0];
-        this.currentFile.setText(path);
-        this.currentFile.title = path;
-      } else {
-        const names = Array.from(activeFiles).map((p) => {
-          const parts = p.split("/");
-          return parts[parts.length - 1] || p;
-        });
-        this.currentFile.setText(this.tr("batch.activeParallel", { count: activeFiles.size, names: names.join(", ") }));
-        this.currentFile.title = Array.from(activeFiles).join("\n");
-        this.progress.status.setText(this.tr("progress.evaluating"));
-      }
-    };
-    const prepared = [];
-    const waiters = /* @__PURE__ */ new Set();
-    const pendingTasks = /* @__PURE__ */ new Set();
-    let nextReadIndex = 0;
-    let pendingReads = 0;
-    let readingComplete = false;
-    const notify = () => {
-      for (const wake of [...waiters]) wake();
-    };
-    const waitFor = (ready) => ready() ? Promise.resolve() : new Promise((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener("abort", onAbort);
-        waiters.delete(wake);
-        resolve();
-      };
-      const onAbort = () => finish();
-      const wake = () => {
-        if (ready()) finish();
-      };
-      waiters.add(wake);
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-    const prepareNext = async () => {
-      if (signal.aborted || readingComplete || nextReadIndex >= files.length) return;
-      const file = files[nextReadIndex++];
-      if (!file) return;
-      pendingReads++;
-      try {
-        const state = await this.plugin.buildNoteState(file);
-        if (signal.aborted) return;
-        prepared.push({ file, state });
-      } catch (error) {
-        prepared.push({ file, error });
-      } finally {
-        pendingReads--;
-      }
-      notify();
-    };
-    const schedulePrefetch = () => {
-      if (signal.aborted || readingComplete) return;
-      while (prepared.length + pendingReads < concurrency * 2 && nextReadIndex < files.length) {
-        const task = prepareNext();
-        pendingTasks.add(task);
-        void task.finally(() => pendingTasks.delete(task));
-      }
-      if (nextReadIndex >= files.length && pendingReads === 0) {
-        readingComplete = true;
-        notify();
-      }
-    };
-    const runWorker = async () => {
-      while (!signal.aborted) {
-        await waitFor(() => signal.aborted || prepared.length > 0 || readingComplete);
-        if (signal.aborted || !prepared.length && readingComplete) break;
-        const item = prepared.shift();
-        if (!item) continue;
-        notify();
-        schedulePrefetch();
-        const { file } = item;
-        activeFiles.add(file.path);
-        updateActiveFilesDisplay();
-        let finished = false;
-        try {
-          if (item.error) throw item.error;
-          const results = await this.plugin.evaluateFile(file, session, signal, void 0, item.state);
-          if (signal.aborted) break;
-          const probabilities = new Map(results.map((result) => [tagKey(result.tagName), result.probability]));
-          const eligible = results.filter((result) => isEligible(result, session.threshold));
-          const existing = await this.plugin.readFileTags(file);
-          const plan = planTagChanges(existing, eligible.map((result) => result.tagName), /* @__PURE__ */ new Set(), false);
-          if (signal.aborted) break;
-          finished = true;
-          if (plan.add.length || plan.remove.length) {
-            this.scanned.push({ file, existing, plan, probabilities, approved: true, status: "pending" });
-            this.added += plan.add.length;
-            this.removed += plan.remove.length;
-            this.modified++;
-          } else {
-            this.unchanged++;
-          }
-        } catch (error) {
-          if (error instanceof ModelError && error.code === "cancelled") break;
-          this.failed++;
-          finished = true;
-          this.failedEntries.push({ file, error: this.plugin.errorText(error) });
-          if (error instanceof ModelError && (error.code === "config" || error.code === "quota" || error.code === "http" && [401, 402, 403, 404, 429].includes(error.status))) this.controller?.abort();
-        } finally {
-          activeFiles.delete(file.path);
-          updateActiveFilesDisplay();
-          if (finished) this.processed++;
-          this.scheduleRefresh();
-        }
-      }
-    };
+    this.scanSession = session;
+    let aborted = signal.aborted;
     try {
-      schedulePrefetch();
-      signal.addEventListener("abort", notify, { once: true });
-      await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
-      while (pendingTasks.size) await Promise.all([...pendingTasks]);
+      let lastProcessed = -1;
+      const result = await this.engine.scan({
+        files,
+        tags: selectedTags,
+        concurrency,
+        signal,
+        onEntry: (entry) => {
+          this.scanned.push(entry);
+          this.added += entry.plan.add.length;
+          this.removed += entry.plan.remove.length;
+          this.modified++;
+        },
+        onFailure: (file, error) => {
+          this.failed++;
+          this.failedEntries.push({ file, error });
+        },
+        onProgress: (progress) => {
+          this.processed = progress.processed;
+          this.unchanged = progress.unchanged;
+          this.updateActiveFilesDisplay(progress.activeFiles, concurrency);
+          if (progress.processed !== lastProcessed) {
+            lastProcessed = progress.processed;
+            this.scheduleRefresh();
+          }
+        }
+      });
+      aborted = signal.aborted || result.aborted;
     } finally {
-      signal.removeEventListener("abort", notify);
-      waiters.clear();
+      this.scanSession = void 0;
       if (this.controller) this.plugin.releaseController(this.controller);
       this.running = this.plugin.batchRunning = false;
       if (this.closed) {
         if (this.background) {
           this.background = false;
           this.reopenCompleted = true;
-          if (signal.aborted) {
+          if (aborted) {
             new import_obsidian8.Notice(this.tr("batch.scanCancelled"));
           } else {
             const hasChanges = this.scanned.length > 0;
@@ -3567,7 +3671,6 @@ var BatchTagModal = class extends import_obsidian8.Modal {
           }
         }
       } else {
-        const aborted = signal.aborted;
         const hasChanges = this.scanned.length > 0;
         this.picker.setDisabled(false);
         if (this.thresholdTriggerEl) this.thresholdTriggerEl.disabled = false;
@@ -3620,14 +3723,11 @@ var BatchTagModal = class extends import_obsidian8.Modal {
     if (this.thresholdTriggerEl) this.thresholdTriggerEl.disabled = true;
     this.syncReviewItem(entry);
     try {
-      await this.plugin.applyTagPlan(entry.file, entry.plan);
-      entry.status = "applied";
-      entry.approved = false;
-      entry.error = void 0;
-    } catch (error) {
-      entry.status = "failed";
-      entry.error = this.plugin.errorText(error);
-      this.failed++;
+      await this.engine.applyEntries([entry], {
+        onEntry: (_entry, written) => {
+          if (!written) this.failed++;
+        }
+      });
     } finally {
       this.running = this.plugin.batchRunning = false;
       this.applying = false;
@@ -3670,26 +3770,21 @@ var BatchTagModal = class extends import_obsidian8.Modal {
     this.progress.update(0, this.applyTotal);
     this.renderReview();
     try {
-      for (const entry of entries) {
-        if (signal.aborted) break;
-        try {
-          const written = await this.plugin.applyTagPlan(entry.file, entry.plan);
-          this.added += written.added.length;
-          this.removed += written.removed.length;
-          if (written.modified) this.modified++;
-          entry.status = "applied";
-          entry.approved = false;
-          entry.error = void 0;
-        } catch (error) {
-          this.failed++;
-          entry.status = "failed";
-          entry.error = this.plugin.errorText(error);
-        } finally {
+      await this.engine.applyEntries(entries, {
+        signal,
+        onEntry: (entry, written) => {
+          if (written) {
+            this.added += written.added.length;
+            this.removed += written.removed.length;
+            if (written.modified) this.modified++;
+          } else {
+            this.failed++;
+          }
           this.applyProcessed++;
           if (!this.closed) this.syncReviewItem(entry);
           this.scheduleRefresh();
         }
-      }
+      });
     } finally {
       if (this.controller) this.plugin.releaseController(this.controller);
       this.running = this.plugin.batchRunning = false;

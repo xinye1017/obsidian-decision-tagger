@@ -1,11 +1,14 @@
 import { App, Modal, Notice, TFile, type EventRef } from "obsidian";
 import type JevTaggerPlugin from "./main";
 import { t, TranslationKey } from "./i18n";
-import { isEligible, ModelError, validateProfile } from "./modelClient";
+import { isEligible, validateProfile } from "./modelClient";
 import { ProgressView } from "./progressView";
 import { ScopePicker } from "./scopePicker";
 import type { BatchTagLayout } from "./settings";
-import { planTagChanges, tagKey, type TagPlan } from "./tags";
+import { planTagChanges, tagKey } from "./tags";
+import { BatchEngine, type BatchScanEntry } from "./batchEngine";
+
+export type { BatchScanEntry } from "./batchEngine";
 
 /** Hidden paths and templates are never scanned, whatever the scope is. */
 export function isScannablePath(path: string): boolean {
@@ -32,16 +35,6 @@ export function countNotesByFolder(paths: string[]): Map<string, number> {
 	return counts;
 }
 
-export interface BatchScanEntry {
-	file: TFile;
-	existing: string[];
-	plan: TagPlan;
-	probabilities: Map<string, number>;
-	approved: boolean;
-	status: "pending" | "applied" | "failed";
-	error?: string;
-}
-
 interface BatchFailedEntry {
 	file: TFile;
 	error: string;
@@ -49,8 +42,7 @@ interface BatchFailedEntry {
 
 interface PreparedNote {
 	file: TFile;
-	state?: Record<string, unknown>;
-	error?: unknown;
+	state: Record<string, unknown>;
 }
 
 export class BatchTagModal extends Modal {
@@ -115,6 +107,20 @@ export class BatchTagModal extends Modal {
 	private rootCount = 0;
 	private countsStale = true;
 	private refreshQueued = false;
+	private scanSession?: ReturnType<JevTaggerPlugin["createEvaluationSession"]>;
+	private engine = new BatchEngine<PreparedNote>({
+		prepare: async file => ({ file, state: await this.plugin.buildNoteState(file) }),
+		evaluate: async (prepared, _tags, signal) => this.plugin.evaluateFile(prepared.file, this.scanSession!, signal, undefined, prepared.state),
+		buildPlan: async (file, results) => {
+			const probabilities = new Map(results.map(result => [tagKey(result.tagName), result.probability]));
+			const eligible = results.filter(result => isEligible(result, this.scanSession!.threshold));
+			const existing = await this.plugin.readFileTags(file);
+			const plan = planTagChanges(existing, eligible.map(result => result.tagName), new Set<string>(), false);
+			return { existing, plan, probabilities };
+		},
+		apply: (file, plan) => this.plugin.applyTagPlan(file, plan),
+		errorText: error => this.plugin.errorText(error),
+	});
 	constructor(app: App, private plugin: JevTaggerPlugin) { super(app); }
 	private invalidateCounts = () => { this.countsStale = true; };
 	private countEvents: EventRef[] = [];
@@ -780,6 +786,26 @@ export class BatchTagModal extends Modal {
 		];
 	}
 
+	private updateActiveFilesDisplay(activePaths: string[], concurrency: number) {
+		if (this.closed) return;
+		if (activePaths.length === 0) {
+			this.currentFile.setText("");
+			this.currentFile.title = "";
+		} else if (concurrency === 1) {
+			const path = activePaths[0];
+			this.currentFile.setText(path);
+			this.currentFile.title = path;
+		} else {
+			const names = activePaths.map(p => {
+				const parts = p.split("/");
+				return parts[parts.length - 1] || p;
+			});
+			this.currentFile.setText(this.tr("batch.activeParallel", { count: activePaths.length, names: names.join(", ") }));
+			this.currentFile.title = activePaths.join("\n");
+			this.progress.status.setText(this.tr("progress.evaluating"));
+		}
+	}
+
 	private cancel() {
 		this.controller?.abort();
 		this.stop.disabled = true;
@@ -834,140 +860,46 @@ export class BatchTagModal extends Modal {
 		this.progress.status.setText(this.tr("batch.scanningStatus", { processed: 0, total: files.length }));
 		this.renderReview();
 		this.renderErrors();
-		const activeFiles = new Set<string>();
+		this.scanSession = session;
 
-		const updateActiveFilesDisplay = () => {
-			if (this.closed) return;
-			if (activeFiles.size === 0) {
-				this.currentFile.setText("");
-				this.currentFile.title = "";
-			} else if (concurrency === 1) {
-				const path = Array.from(activeFiles)[0];
-				this.currentFile.setText(path);
-				this.currentFile.title = path;
-			} else {
-				const names = Array.from(activeFiles).map(p => {
-					const parts = p.split("/");
-					return parts[parts.length - 1] || p;
-				});
-				this.currentFile.setText(this.tr("batch.activeParallel", { count: activeFiles.size, names: names.join(", ") }));
-				this.currentFile.title = Array.from(activeFiles).join("\n");
-				this.progress.status.setText(this.tr("progress.evaluating"));
-			}
-		};
-
-		const prepared: PreparedNote[] = [];
-		const waiters = new Set<() => void>();
-		const pendingTasks = new Set<Promise<void>>();
-		let nextReadIndex = 0;
-		let pendingReads = 0;
-		let readingComplete = false;
-		const notify = () => { for (const wake of [...waiters]) wake(); };
-		const waitFor = (ready: () => boolean) => ready() ? Promise.resolve() : new Promise<void>(resolve => {
-			let settled = false;
-			const finish = () => {
-				if (settled) return;
-				settled = true;
-				signal.removeEventListener("abort", onAbort);
-				waiters.delete(wake);
-				resolve();
-			};
-			const onAbort = () => finish();
-			const wake = () => { if (ready()) finish(); };
-			waiters.add(wake);
-			signal.addEventListener("abort", onAbort, { once: true });
-		});
-		const prepareNext = async (): Promise<void> => {
-			if (signal.aborted || readingComplete || nextReadIndex >= files.length) return;
-			const file = files[nextReadIndex++];
-			if (!file) return;
-			pendingReads++;
-			try {
-				const state = await this.plugin.buildNoteState(file);
-				if (signal.aborted) return;
-				prepared.push({ file, state });
-			} catch (error) {
-				prepared.push({ file, error });
-			} finally {
-				pendingReads--;
-			}
-			notify();
-		};
-		const schedulePrefetch = () => {
-			if (signal.aborted || readingComplete) return;
-			while (prepared.length + pendingReads < concurrency * 2 && nextReadIndex < files.length) {
-				const task = prepareNext();
-				pendingTasks.add(task);
-				void task.finally(() => pendingTasks.delete(task));
-			}
-			if (nextReadIndex >= files.length && pendingReads === 0) {
-				readingComplete = true;
-				notify();
-			}
-		};
-
-		const runWorker = async () => {
-			while (!signal.aborted) {
-				await waitFor(() => signal.aborted || prepared.length > 0 || readingComplete);
-				if (signal.aborted || (!prepared.length && readingComplete)) break;
-				const item = prepared.shift();
-				if (!item) continue;
-				notify();
-				schedulePrefetch();
-				const { file } = item;
-
-				activeFiles.add(file.path);
-				updateActiveFilesDisplay();
-				let finished = false;
-				try {
-					if (item.error) throw item.error;
-					const results = await this.plugin.evaluateFile(file, session, signal, undefined, item.state);
-					if (signal.aborted) break;
-					const probabilities = new Map(results.map(result => [tagKey(result.tagName), result.probability]));
-					const eligible = results.filter(result => isEligible(result, session.threshold));
-					const existing = await this.plugin.readFileTags(file);
-					const plan = planTagChanges(existing, eligible.map(result => result.tagName), new Set<string>(), false);
-					if (signal.aborted) break;
-					finished = true;
-					if (plan.add.length || plan.remove.length) {
-						this.scanned.push({ file, existing, plan, probabilities, approved: true, status: "pending" });
-						this.added += plan.add.length;
-						this.removed += plan.remove.length;
-						this.modified++;
-					} else {
-						this.unchanged++;
-					}
-				} catch (error) {
-					if (error instanceof ModelError && error.code === "cancelled") break;
-					this.failed++;
-					finished = true;
-					this.failedEntries.push({ file, error: this.plugin.errorText(error) });
-					// Stop the scan when no key can serve the request any more.
-					if (error instanceof ModelError && (error.code === "config" || error.code === "quota" || (error.code === "http" && [401, 402, 403, 404, 429].includes(error.status)))) this.controller?.abort();
-				} finally {
-					activeFiles.delete(file.path);
-					updateActiveFilesDisplay();
-					if (finished) this.processed++;
-					this.scheduleRefresh();
-				}
-			}
-		};
-
+		let aborted = signal.aborted;
 		try {
-			schedulePrefetch();
-			signal.addEventListener("abort", notify, { once: true });
-			await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
-			while (pendingTasks.size) await Promise.all([...pendingTasks]);
+			let lastProcessed = -1;
+			const result = await this.engine.scan({
+				files,
+				tags: selectedTags,
+				concurrency,
+				signal,
+				onEntry: entry => {
+					this.scanned.push(entry);
+					this.added += entry.plan.add.length;
+					this.removed += entry.plan.remove.length;
+					this.modified++;
+				},
+				onFailure: (file, error) => {
+					this.failed++;
+					this.failedEntries.push({ file, error });
+				},
+				onProgress: progress => {
+					this.processed = progress.processed;
+					this.unchanged = progress.unchanged;
+					this.updateActiveFilesDisplay(progress.activeFiles, concurrency);
+					if (progress.processed !== lastProcessed) {
+						lastProcessed = progress.processed;
+						this.scheduleRefresh();
+					}
+				},
+			});
+			aborted = signal.aborted || result.aborted;
 		} finally {
-			signal.removeEventListener("abort", notify);
-			waiters.clear();
+			this.scanSession = undefined;
 			if (this.controller) this.plugin.releaseController(this.controller);
 			this.running = this.plugin.batchRunning = false;
 			if (this.closed) {
 				if (this.background) {
 					this.background = false;
 					this.reopenCompleted = true;
-					if (signal.aborted) {
+					if (aborted) {
 						new Notice(this.tr("batch.scanCancelled"));
 					} else {
 						const hasChanges = this.scanned.length > 0;
@@ -990,7 +922,6 @@ export class BatchTagModal extends Modal {
 					}
 				}
 			} else {
-				const aborted = signal.aborted;
 				const hasChanges = this.scanned.length > 0;
 				this.picker.setDisabled(false);
 				if (this.thresholdTriggerEl) this.thresholdTriggerEl.disabled = false;
@@ -1015,9 +946,7 @@ export class BatchTagModal extends Modal {
 				this.refresh();
 			}
 		}
-	}
-
-	private formatBackgroundNotice(): string {
+	}	private formatBackgroundNotice(): string {
 		const count = this.scanned.length;
 		if (count > 0 && this.failed > 0) {
 			return this.tr("batch.backgroundDoneWithErrors", { count, failed: this.failed });
@@ -1047,14 +976,9 @@ export class BatchTagModal extends Modal {
 		if (this.thresholdTriggerEl) this.thresholdTriggerEl.disabled = true;
 		this.syncReviewItem(entry);
 		try {
-			await this.plugin.applyTagPlan(entry.file, entry.plan);
-			entry.status = "applied";
-			entry.approved = false;
-			entry.error = undefined;
-		} catch (error) {
-			entry.status = "failed";
-			entry.error = this.plugin.errorText(error);
-			this.failed++;
+			await this.engine.applyEntries([entry], {
+				onEntry: (_entry, written) => { if (!written) this.failed++; },
+			});
 		} finally {
 			this.running = this.plugin.batchRunning = false;
 			this.applying = false;
@@ -1098,26 +1022,21 @@ export class BatchTagModal extends Modal {
 		this.progress.update(0, this.applyTotal);
 		this.renderReview();
 		try {
-			for (const entry of entries) {
-				if (signal.aborted) break;
-				try {
-					const written = await this.plugin.applyTagPlan(entry.file, entry.plan);
-					this.added += written.added.length;
-					this.removed += written.removed.length;
-					if (written.modified) this.modified++;
-					entry.status = "applied";
-					entry.approved = false;
-					entry.error = undefined;
-				} catch (error) {
-					this.failed++;
-					entry.status = "failed";
-					entry.error = this.plugin.errorText(error);
-				} finally {
+			await this.engine.applyEntries(entries, {
+				signal,
+				onEntry: (entry, written) => {
+					if (written) {
+						this.added += written.added.length;
+						this.removed += written.removed.length;
+						if (written.modified) this.modified++;
+					} else {
+						this.failed++;
+					}
 					this.applyProcessed++;
 					if (!this.closed) this.syncReviewItem(entry);
 					this.scheduleRefresh();
-				}
-			}
+				},
+			});
 		} finally {
 			if (this.controller) this.plugin.releaseController(this.controller);
 			this.running = this.plugin.batchRunning = false;

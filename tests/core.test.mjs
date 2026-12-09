@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { build } from 'esbuild';
 
-const built = await build({ stdin: { contents: `export * from './src/modelClient'; export * from './src/keyPool'; export * from './src/keyProbe'; export * from './src/frontmatter'; export * from './src/tags'; export * from './src/batchTagModal'; export * from './src/tagIndex'; export * from './src/i18n'; export {default as PluginClass} from './src/main';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', external: ['obsidian'], write: false });
+const built = await build({ stdin: { contents: `export * from './src/modelClient'; export * from './src/keyPool'; export * from './src/keyProbe'; export * from './src/frontmatter'; export * from './src/tags'; export * from './src/batchTagModal'; export * from './src/tagIndex'; export * from './src/i18n'; export * from './src/batchEngine'; export {default as PluginClass} from './src/main';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', external: ['obsidian'], write: false });
 const element = () => ({ text: '', setText(value) { this.text = value; }, empty() {}, title: '', disabled: false, addClass() {}, removeClass() {}, toggleClass() {}, removeAttribute() {} });
 function load(request = async () => ({ status: 200, json: {} }), timers = {}) {
  const module = { exports: {} };
@@ -1376,4 +1376,75 @@ test('applyTagPlan counts only inline tags the body actually carried as removed'
  const untouched = await plugin.applyTagPlan({ path: 'plain.md' }, { add: [], remove: ['AI', 'Missing'] });
  assert.deepEqual(plain(untouched), { added: [], removed: [], modified: false }, 'when neither body nor frontmatter carries the targets nothing is reported changed');
  assert.equal(clean['plain.md'], 'Nothing to remove here.\n');
+});
+function fakeEngine(api, overrides = {}) {
+ const files = ['a.md', 'b.md', 'c.md'].map(path => ({ path, basename: path.replace(/\.md$/, '') }));
+ const deps = {
+  prepare: async file => file,
+  evaluate: async () => [decision()],
+  buildPlan: async () => ({ existing: [], plan: { add: ['AI'], remove: [] }, probabilities: new Map([['ai', .9]]) }),
+  apply: async () => ({ added: ['AI'], removed: [], modified: true }),
+  errorText: error => error.message || String(error),
+  ...overrides,
+ };
+ return { engine: new api.BatchEngine(deps), files, tags: [tag()] };
+}
+test('batch engine never exceeds the requested concurrency', async () => {
+ const api = load();
+ let inFlight = 0; let maxInFlight = 0;
+ const { engine, files, tags } = fakeEngine(api, {
+  evaluate: async () => { inFlight++; maxInFlight = Math.max(maxInFlight, inFlight); await new Promise(resolve => setTimeout(resolve, 15)); inFlight--; return [decision()]; },
+ });
+ const many = [...files, ...files.map(file => ({ path: `x-${file.path}`, basename: file.basename }))];
+ const entries = []; const failures = [];
+ const summary = await engine.scan({ files: many, tags, concurrency: 2, onEntry: entry => entries.push(entry), onFailure: (file, error) => failures.push([file.path, error]) });
+ assert.equal(maxInFlight, 2, 'two workers at most, whatever the queue depth');
+ assert.equal(entries.length, 6); assert.equal(failures.length, 0);
+ assert.equal(summary.processed, 6); assert.equal(summary.aborted, false);
+});
+test('batch engine discards late results after cancellation', async () => {
+ const api = load();
+ let finish; let evaluations = 0;
+ const { engine, files, tags } = fakeEngine(api, {
+  evaluate: () => { evaluations++; return new Promise(resolve => { finish = resolve; }); },
+ });
+ const controller = new AbortController();
+ const entries = [];
+ const pending = engine.scan({ files: files.slice(0, 2), tags, concurrency: 1, signal: controller.signal, onEntry: entry => entries.push(entry) });
+ while (!finish) await new Promise(resolve => setTimeout(resolve, 0));
+ controller.abort();
+ finish([decision()]);
+ const summary = await pending;
+ assert.equal(summary.aborted, true);
+ assert.equal(summary.processed, 0, 'a result that lands after cancellation is not counted');
+ assert.equal(entries.length, 0);
+ assert.equal(evaluations, 1, 'no further notes are started');
+});
+test('batch engine collects a failed note without interrupting the batch', async () => {
+ const api = load();
+ const { engine, files, tags } = fakeEngine(api, {
+  evaluate: async prepared => { if (prepared.path === 'b.md') throw new Error('boom'); return [decision()]; },
+ });
+ const entries = []; const failures = []; const progress = [];
+ const summary = await engine.scan({ files, tags, concurrency: 1, onEntry: entry => entries.push(entry), onFailure: (file, error) => failures.push({ path: file.path, error }), onProgress: value => progress.push(value) });
+ assert.deepEqual(entries.map(entry => entry.file.path), ['a.md', 'c.md']);
+ assert.deepEqual(failures, [{ path: 'b.md', error: 'boom' }]);
+ assert.equal(summary.processed, 3); assert.equal(summary.failures, 1); assert.equal(summary.aborted, false);
+ assert.equal(progress.at(-1).processed, 3); assert.equal(progress.at(-1).total, 3);
+});
+test('batch engine applyEntries writes only the entries it is given and reports each outcome', async () => {
+ const api = load();
+ const written = [];
+ const { engine, files } = fakeEngine(api, {
+  apply: async file => { written.push(file.path); if (file.path === 'b.md') throw new Error('disk full'); return { added: ['AI'], removed: [], modified: true }; },
+ });
+ const make = file => ({ file, existing: [], plan: { add: ['AI'], remove: [] }, probabilities: new Map(), approved: true, status: 'pending' });
+ const entries = files.map(make);
+ const outcomes = [];
+ await engine.applyEntries(entries.slice(0, 2), { onEntry: (entry, result) => outcomes.push([entry.file.path, result ? 'ok' : entry.error]) });
+ assert.deepEqual(written, ['a.md', 'b.md'], 'the third entry was never handed to the engine');
+ assert.deepEqual(outcomes, [['a.md', 'ok'], ['b.md', 'disk full']]);
+ assert.equal(entries[0].status, 'applied'); assert.equal(entries[0].approved, false);
+ assert.equal(entries[1].status, 'failed'); assert.equal(entries[1].error, 'disk full');
+ assert.equal(entries[2].status, 'pending', 'unapproved entries stay pending');
 });
