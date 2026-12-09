@@ -47,7 +47,7 @@ export interface TagPlanResult {
 }
 
 export default class JevTaggerPlugin extends Plugin {
-	settings: JevTaggerSettings;
+	settings!: JevTaggerSettings;
 	batchRunning = false;
 	/** Shared by every session so rotation continues across notes and commands. */
 	keyPool = new KeyPool();
@@ -468,6 +468,10 @@ export default class JevTaggerPlugin extends Plugin {
 			const { frontmatter, body } = splitFrontmatter(current);
 			// 1. Inline tags in the body, which never touches the frontmatter block.
 			const nextBody = stripInlineTags(body, removals);
+			// Only count a removal the body actually carried: a plan can name tags
+			// the note never had, and reporting them as removed would overstate
+			// what this round changed.
+			const presentInline = new Set(inlineTags(body).map(tagKey));
 			if (nextBody !== body) {
 				// Only the body changes here, so a note without a block must not gain
 				// an empty one: that would be a visible edit nobody asked for.
@@ -476,7 +480,10 @@ export default class JevTaggerPlugin extends Plugin {
 					await this.app.vault.modify(file, next);
 					this.tagIndex?.changed();
 					current = next;
-					for (const tag of removals) removed.push(tag);
+					for (const tag of removals) {
+						const key = tagKey(tag);
+						if (presentInline.has(key) && !removed.some(done => tagKey(done) === key)) removed.push(tag);
+					}
 				}
 			}
 		}

@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { readFileSync, readdirSync } from 'node:fs';
+import path from 'node:path';
 import { build } from 'esbuild';
 
-const built = await build({ stdin: { contents: `export * from './src/modelClient'; export * from './src/keyPool'; export * from './src/keyProbe'; export * from './src/frontmatter'; export * from './src/tags'; export * from './src/batchTagModal'; export * from './src/tagIndex'; export {default as PluginClass} from './src/main';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', external: ['obsidian'], write: false });
+const built = await build({ stdin: { contents: `export * from './src/modelClient'; export * from './src/keyPool'; export * from './src/keyProbe'; export * from './src/frontmatter'; export * from './src/tags'; export * from './src/batchTagModal'; export * from './src/tagIndex'; export * from './src/i18n'; export {default as PluginClass} from './src/main';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', external: ['obsidian'], write: false });
 const element = () => ({ text: '', setText(value) { this.text = value; }, empty() {}, title: '', disabled: false, addClass() {}, removeClass() {}, toggleClass() {}, removeAttribute() {} });
 function load(request = async () => ({ status: 200, json: {} }), timers = {}) {
  const module = { exports: {} };
@@ -1343,4 +1345,35 @@ test('KeyPool.take selects least-active healthy keys in round-robin order withou
  // k2 cooldown expired and now selectable again
  assert.equal(pool.take(), 'k1');
  assert.equal(pool.take(), 'k2');
+});
+test('source never calls Obsidian APIs newer than the declared minimum version', () => {
+ const srcDir = path.join(process.cwd(), 'src');
+ const files = readdirSync(srcDir, { recursive: true }).filter(name => String(name).endsWith('.ts'));
+ assert.ok(files.length > 0);
+ for (const file of files) {
+  const text = readFileSync(path.join(srcDir, String(file)), 'utf8');
+  for (const forbidden of ['setInstant', 'noticeEl', 'messageEl']) assert.ok(!text.includes(forbidden), `${file} must not reference ${forbidden}`);
+ }
+});
+test('styles.css never uses standalone row-gap or column-gap declarations', () => {
+ const css = readFileSync(path.join(process.cwd(), 'styles.css'), 'utf8');
+ assert.ok(!/(^|[;{\s])(row-gap|column-gap)\s*:/m.test(css), 'use the gap shorthand so partial multicolumn support cannot break layout');
+ assert.match(css, /\.jev-batch-stats \{[^}]*gap: 10px 0;/, 'the batch stats gap keeps its computed layout via the shorthand');
+});
+test('zh and en translation key sets are identical', () => {
+ const { translations } = load();
+ assert.deepEqual(Object.keys(translations.zh).sort(), Object.keys(translations.en).sort());
+});
+test('applyTagPlan counts only inline tags the body actually carried as removed', async () => {
+ const api = load(); const plugin = new api.PluginClass();
+ const files = { 'note.md': 'Body with #AI inline and plain text.\n' };
+ plugin.app = vaultWith(files).app;
+ const written = await plugin.applyTagPlan({ path: 'note.md' }, { add: [], remove: ['AI', 'Missing'] });
+ assert.deepEqual(plain(written), { added: [], removed: ['AI'], modified: true }, 'a removal target absent from the body is not counted');
+ assert.equal(files['note.md'], 'Body with inline and plain text.\n');
+ const clean = { 'plain.md': 'Nothing to remove here.\n' };
+ plugin.app = vaultWith(clean).app;
+ const untouched = await plugin.applyTagPlan({ path: 'plain.md' }, { add: [], remove: ['AI', 'Missing'] });
+ assert.deepEqual(plain(untouched), { added: [], removed: [], modified: false }, 'when neither body nor frontmatter carries the targets nothing is reported changed');
+ assert.equal(clean['plain.md'], 'Nothing to remove here.\n');
 });

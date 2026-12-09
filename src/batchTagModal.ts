@@ -77,10 +77,10 @@ export class BatchTagModal extends Modal {
 	private selectedTags = new Set<string>();
 	private knownTags = new Set<string>();
 	private selectionInitialized = false;
-	private progress: ProgressView;
-	private metrics: HTMLElement[];
+	private progress!: ProgressView;
+	private metrics!: HTMLElement[];
 	private metricLabels: HTMLElement[] = [];
-	private thresholdLabel: HTMLElement;
+	private thresholdLabel!: HTMLElement;
 	private thresholdTriggerEl?: HTMLButtonElement;
 	private thresholdValueEl?: HTMLSpanElement;
 	private thresholdPanelEl?: HTMLElement;
@@ -88,9 +88,9 @@ export class BatchTagModal extends Modal {
 	private thresholdSliderBadge?: HTMLSpanElement;
 	private thresholdSaveTimer = 0;
 	private thresholdExpanded = false;
-	private currentFile: HTMLElement;
-	private start: HTMLButtonElement;
-	private stop: HTMLButtonElement;
+	private currentFile!: HTMLElement;
+	private start!: HTMLButtonElement;
+	private stop!: HTMLButtonElement;
 	private applyBtn!: HTMLButtonElement;
 	private backgroundBtn!: HTMLButtonElement;
 	private scopeSectionEl?: HTMLElement;
@@ -98,8 +98,8 @@ export class BatchTagModal extends Modal {
 	private selectionSummaryEl?: HTMLElement;
 	private tagListEl?: HTMLElement;
 	private layoutButtons = new Map<BatchTagLayout, HTMLButtonElement>();
-	private picker: ScopePicker;
-	private resultsSection: HTMLElement;
+	private picker!: ScopePicker;
+	private resultsSection!: HTMLElement;
 	private reviewToolbarEl?: HTMLElement;
 	private reviewSummaryEl?: HTMLElement;
 	private reviewSelectAllBtn?: HTMLButtonElement;

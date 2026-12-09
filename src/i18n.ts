@@ -7,7 +7,7 @@ export const LANGUAGE_OPTIONS: Record<Language, string> = {
 	en: "English",
 };
 
-const translations = {
+export const translations = {
 	zh: {
 		"plugin.ribbon": "笔记分类",
 		"plugin.ribbonBatch": "批量分类",
