@@ -1,9 +1,9 @@
 # Decision Tagger — Project Rules & Release Guide
 
-## 1. Current State (`v1.5.4`)
+## 1. Current State (`v1.5.5`)
 
 - **Plugin ID / Name**: `decision-tagger` / `Decision Tagger`
-- **Version / Min Obsidian**: `1.5.4` / `minAppVersion: "1.4.16"` (`isDesktopOnly: false`)
+- **Version / Min Obsidian**: `1.5.5` / `minAppVersion: "1.4.16"` (`isDesktopOnly: false`)
 - **Plugin & Repo Descriptions**:
   - `manifest.json` & `package.json`: `"Automatically classify your notes with decision models."`
   - GitHub Repository: `"Automatically classify your notes in Obsidian with decision models."`
